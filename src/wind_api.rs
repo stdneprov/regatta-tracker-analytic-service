@@ -8,7 +8,6 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use once_cell::sync::Lazy;
 
-// === Структуры ответа ===
 #[derive(Debug, Deserialize)]
 pub struct OpenMeteoResponse {
     pub hourly: HourlyData,
@@ -16,20 +15,19 @@ pub struct OpenMeteoResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct HourlyData {
-    pub time: Vec<String>,              // ["2026-03-08T00:00", ...]
-    pub wind_speed_10m: Vec<f64>,       // км/ч
-    pub wind_direction_10m: Vec<f64>,   // градусы
+    pub time: Vec<String>,
+    pub wind_speed_10m: Vec<f64>,
+    pub wind_direction_10m: Vec<f64>,
 }
 
-// === Кэш ===
 static WIND_CACHE: Lazy<Mutex<LruCache<String, WindSample>>> = Lazy::new(|| {
     Mutex::new(LruCache::new(NonZeroUsize::new(500).unwrap()))
 });
 
 #[derive(Debug, Clone, Copy)]
 pub struct WindSample {
-    pub speed_ms: f64,       // м/с
-    pub direction_deg: f64,  // градусы
+    pub speed_ms: f64,
+    pub direction_deg: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -53,9 +51,7 @@ impl WindService {
         }
     }
 
-    /// Запрос ветра для одной точки
     async fn fetch_wind(&self, lat: f64, lon: f64, timestamp_millis: i64) -> Result<Option<WindSample>> {
-        // Кэш-ключ
         let dt = Utc.timestamp_millis_opt(timestamp_millis)
             .single()
             .expect("Invalid timestamp");
@@ -66,7 +62,6 @@ impl WindService {
             return Ok(Some(*cached));
         }
 
-        // Запрос к API
         let url = format!(
             "https://archive-api.open-meteo.com/v1/era5?\
              latitude={}&longitude={}&\
@@ -84,20 +79,18 @@ impl WindService {
             .with_context(|| format!("API error: {}", url))?
             .json()
             .await
-            .context("Failed to parse JSON response")?;  // ← явный контекст для вывода типа
+            .context("Failed to parse JSON response")?;
 
-        // Ищем ближайший час
         let target_dt = Utc.timestamp_millis_opt(timestamp_millis)
             .single()
             .expect("Invalid timestamp");
-        let target_hour = target_dt.hour();  // ← Timelike::hour()
+        let target_hour = target_dt.hour();
         
         for (i, time_str) in response.hourly.time.iter().enumerate() {
-            // Парсим "2026-03-08T10:00"
             if let Ok(hour_dt) = NaiveDateTime::parse_from_str(time_str, "%Y-%m-%dT%H:%M") {
                 if hour_dt.hour() == target_hour && hour_dt.date() == target_dt.date_naive() {
                     let sample = WindSample {
-                        speed_ms: response.hourly.wind_speed_10m[i] / 3.6,  // км/ч → м/с
+                        speed_ms: response.hourly.wind_speed_10m[i] / 3.6,
                         direction_deg: response.hourly.wind_direction_10m[i],
                     };
                     WIND_CACHE.lock().unwrap().put(cache_key, sample);
@@ -108,7 +101,6 @@ impl WindService {
         Ok(None)
     }
 
-    /// Сэмплинг + интерполяция
     pub async fn get_wind_interpolated(
         &self,
         track_points: &[(f64, f64, i64)],
@@ -153,7 +145,7 @@ impl WindService {
         samples: &[Option<WindSample>],
     ) -> Vec<Option<WindData>> {
         let mut result = Vec::with_capacity(points.len());
-        for &(_, _, point_ts) in points.iter() {  // ← _point_idx
+        for &(_, _, point_ts) in points.iter() {
             let wind = self.interpolate_point(point_ts, points, sample_indices, samples);
             result.push(wind);
         }
@@ -206,6 +198,6 @@ impl WindService {
         let mut diff = a1 - a0;
         if diff > 180.0 { diff -= 360.0; }
         else if diff < -180.0 { diff += 360.0; }
-        (a0 + t * diff + 360.0) % 360.0  // ← убрали лишние скобки
+        (a0 + t * diff + 360.0) % 360.0
     }
 }

@@ -3,7 +3,8 @@ mod s3_client;
 mod worker;
 mod wind_api;
 mod graph_plotter;
-mod reporter;
+mod html_report;
+mod pdf_generator;
 
 use anyhow::Result;
 use tracing_subscriber;

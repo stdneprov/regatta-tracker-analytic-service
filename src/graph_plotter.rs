@@ -1,175 +1,431 @@
-// src/graph_plotter.rs
 use plotters::prelude::*;
 use polars::prelude::*;
+use std::fs;
 use std::path::Path;
 use anyhow::Result;
+use std::ops::Range;
+use plotters::style::{TextStyle, FontDesc, FontStyle};
 
-fn extract_f64(df: &DataFrame, col: &str) -> Result<Vec<f64>> {
-    Ok(df.column(col)?.f64()?.into_no_null_iter().collect())
+enum GraphElement {
+    TriangleUp,
+    TriangleDown,
+    Arrow,
+    Line
 }
 
-fn extract_f32(df: &DataFrame, col: &str) -> Result<Vec<f32>> {
-    Ok(df.column(col)?.f32()?.into_no_null_iter().collect())
+fn maneuver_color(maneuver_type: &str) -> RGBColor {
+    match maneuver_type {
+        "gybe" => RGBColor(255, 140, 0),
+        "tack" => RGBColor(30, 144, 255),
+        _ => RGBColor(128, 128, 128),
+    }
 }
 
-fn extract_str(df: &DataFrame, col: &str) -> Result<Vec<String>> {
-    Ok(df.column(col)?.str()?.into_iter().map(|s| s.unwrap_or("").to_string()).collect())
+pub fn rotate_point(
+    x: f64,
+    y: f64,
+    angle_deg: f64,
+) -> (f64, f64) {
+    let a = (angle_deg).to_radians();
+
+    let cos = a.cos();
+    let sin = a.sin();
+
+    let x_new = x * cos - y * sin;
+    let y_new = x * sin + y * cos;
+
+    (x_new, y_new)
 }
 
-pub fn plot_race_track(
-    track_df: &DataFrame,
-    maneuvers_df: &DataFrame,
-    output_path: &Path,
-) -> Result<()> {
-    let lats = extract_f64(track_df, "latitude")?;
-    let lons = extract_f64(track_df, "longitude")?;
-    let azimuths = extract_f32(track_df, "azimuth")?;
-    let wind_azimuths = extract_f32(track_df, "wind_azimuth")?;
-    let wind_speeds = extract_f32(track_df, "wind_speed")?;
-    let maneuver_ids: Vec<Option<i32>> = track_df.column("maneuver_id")?.i32()?.into_iter().collect();
-    let maneuver_centers = extract_str(track_df, "maneuver_center")?;
+pub fn arrow_shape(
+    x: f64,
+    y: f64,
+    azimuth_deg: f64,
+    length: f64,
+) -> Vec<[(f64, f64); 2]> {
 
-    if lats.is_empty() { return Err(anyhow::anyhow!("Empty track")); }
+    let angle = -azimuth_deg;
 
-    let x_range = (lons.iter().cloned().fold(f64::INFINITY, f64::min) - 0.0001)
-        ..(lons.iter().cloned().fold(f64::NEG_INFINITY, f64::max) + 0.0001);
-    let y_range = (lats.iter().cloned().fold(f64::INFINITY, f64::min) - 0.0001)
-        ..(lats.iter().cloned().fold(f64::NEG_INFINITY, f64::max) + 0.0001);
+    let tip = rotate_point(0.0, length, angle);
 
-    let root = BitMapBackend::new(output_path, (1800, 1000)).into_drawing_area();
+    let left = rotate_point(-length * 0.25, length * 0.75, angle);
+    let right = rotate_point(length * 0.25, length * 0.75, angle);
+
+    let tip = (tip.0 + x, tip.1 + y);
+    let left = (left.0 + x, left.1 + y);
+    let right = (right.0 + x, right.1 + y);
+
+    vec![
+        [(x, y), tip],       // стержень
+        [tip, left],         // левая грань
+        [tip, right],        // правая грань
+    ]
+}
+
+pub fn triangle_up(cx: f64, cy: f64, r: f64) -> [(f64, f64); 3] {
+    let sqrt3_2 = 3.0_f64.sqrt() / 2.0;
+    
+    [
+        (cx, cy + r),
+        (cx + r * sqrt3_2, cy - r * 0.5),
+        (cx - r * sqrt3_2, cy - r * 0.5),
+    ]
+}
+
+pub fn triangle_down(cx: f64, cy: f64, r: f64) -> [(f64, f64); 3] {
+    let sqrt3_2 = 3.0_f64.sqrt() / 2.0;
+    
+    [
+        (cx, cy - r),
+        (cx - r * sqrt3_2, cy + r * 0.5),
+        (cx + r * sqrt3_2, cy + r * 0.5),
+    ]
+}
+
+fn equal_scale_ranges(
+    min_lon: f64, max_lon: f64,
+    min_lat: f64, max_lat: f64,
+    plot_w_px: f64,
+    plot_h_px: f64,
+    padding: f64,
+) -> (Range<f64>, Range<f64>, f64) {
+    
+    let center_lon = (min_lon + max_lon) / 2.0;
+    let center_lat = (min_lat + max_lat) / 2.0;
+    
+    let mut lon_span = (max_lon - min_lon) * padding;
+    let mut lat_span = (max_lat - min_lat) * padding;
+    if lon_span < 1e-9 { lon_span = 0.001; }
+    if lat_span < 1e-9 { lat_span = 0.001; }
+    
+    let upx_lon = lon_span / plot_w_px;
+    let upx_lat = lat_span / plot_h_px;
+    
+    let target_upx = upx_lon.max(upx_lat);
+    
+    let final_lon = target_upx * plot_w_px;
+    let final_lat = target_upx * plot_h_px;
+    
+    (
+        (center_lon - final_lon / 2.0)..(center_lon + final_lon / 2.0),
+        (center_lat - final_lat / 2.0)..(center_lat + final_lat / 2.0),
+        target_upx,
+    )
+}
+
+fn triangle_to_pixels(
+    verts: [(f64, f64); 3],
+    icon_x: i32,
+    icon_y: i32,
+    icon_size: u32,
+) -> Vec<(i32, i32)> {
+    let scale = (icon_size as f64 / 2.0) - 3.0;
+    let center_x = icon_x + (icon_size / 2) as i32;
+    let center_y = icon_y + (icon_size / 2) as i32;
+    
+    verts.iter().map(|(x, y)| {
+        (
+            (x * scale) as i32 + center_x,
+            center_y - (y * scale) as i32,
+        )
+    }).collect()
+}
+
+fn point_to_pixels(
+    point: (f64, f64),
+    icon_x: i32,
+    icon_y: i32,
+    icon_size: u32,
+) -> (i32, i32) {
+    let scale = (icon_size as f64) - 6.0;
+    let start_x = icon_x + 3;
+    let start_y = icon_y + (icon_size / 2) as i32;
+    
+    (
+        (point.0 * scale) as i32 + start_x,
+        (point.1 * scale) as i32 + start_y,
+    )
+}
+
+fn draw_legend<DB: DrawingBackend>(
+    root: &DrawingArea<DB, plotters::coord::Shift>,
+    canvas_w: u32,
+    entries: Vec<(&str, ShapeStyle, GraphElement)>,
+) {
+    let padding = 50u32;
+    let line_height = 100u32;
+    let icon_size = 75u32;
+    let text_offset = 125i32;
+    
+    let width = 500i32;
+    let height = (entries.len() as u32 * line_height) as i32;
+    
+    let x0 = (canvas_w as i32) - (width + padding as i32);
+    let y0 = padding as i32;
+    let x1 = (canvas_w as i32) - (padding as i32);
+    let y1 = y0 + height;
+    
+    let _ = root.draw(&Rectangle::new([(x0, y0), (x1, y1)], WHITE.filled()));
+    let _ = root.draw(&Rectangle::new([(x0, y0), (x1, y1)], BLACK.stroke_width(1)));
+    
+    let text_style = TextStyle::from(
+        FontDesc::new(plotters::style::FontFamily::Name("sans-serif"), 40.0, FontStyle::Normal)
+    ).color(&BLACK);
+    
+    
+    
+    for (i, (text, style, element)) in entries.iter().enumerate() {
+        let y = (padding + 5 + i as u32 * line_height) as i32;
+        let icon_x = x0 + 5;
+        
+        match element {
+            GraphElement::TriangleUp | GraphElement::TriangleDown => {
+                let unit_verts: [(f64, f64); 3] = match element {
+                    GraphElement::TriangleUp => triangle_up(0.0, 0.0, 1.0),
+                    GraphElement::TriangleDown => triangle_down(0.0, 0.0, 1.0),
+                    _ => unreachable!(),
+                };
+                
+                let verts = triangle_to_pixels(unit_verts, icon_x, y, icon_size);
+                let _ = root.draw(&Polygon::new(verts, (*style).filled()));
+            }
+            
+            GraphElement::Arrow => {
+                let segments_f64 = arrow_shape(0.0, 0.0, 90.0, 1.0);
+                
+                for seg_f64 in &segments_f64 {
+                    let start = point_to_pixels(seg_f64[0], icon_x, y, icon_size);
+                    let end = point_to_pixels(seg_f64[1], icon_x, y, icon_size);
+                    
+                    let _ = root.draw(&PathElement::new(vec![start, end], *style));
+                }
+            }
+            
+            GraphElement::Line => {
+                let _ = root.draw(&PathElement::new(
+                    vec![(icon_x, y + (icon_size/2) as i32), 
+                         (icon_x + icon_size as i32, y + (icon_size/2) as i32)],
+                    *style,
+                ));
+            }
+        }
+        
+        let _ = root.draw(&Text::new(
+            *text,
+            (icon_x + text_offset, y + (icon_size / 2) as i32 - 3),
+            text_style.clone(),
+        ));
+    }
+}
+
+pub fn draw_full_track(df: &DataFrame, output: &str) -> anyhow::Result<()> {
+    let lats = df.column("latitude")?.f64()?;
+    let lons = df.column("longitude")?.f64()?;
+    let wind = df.column("wind_azimuth")?.f64()?;
+    let azimuths = df.column("azimuth")?.f64()?;
+
+    let min_lat = lats.min().unwrap(); let max_lat = lats.max().unwrap();
+    let min_lon = lons.min().unwrap(); let max_lon = lons.max().unwrap();
+
+    let (canvas_w, canvas_h, margin) = (2000, 2000, 20);
+    let plot_w = (canvas_w - 2*margin) as f64;
+    let plot_h = (canvas_h - 2*margin) as f64;
+
+    let (x_range, y_range, upx) = equal_scale_ranges(
+        min_lon, max_lon, min_lat, max_lat,
+        plot_w, plot_h,
+        1.1
+    );
+
+    let root = BitMapBackend::new(output, (canvas_w, canvas_h)).into_drawing_area();
     root.fill(&WHITE)?;
 
     let mut chart = ChartBuilder::on(&root)
-        .caption("Трасса гонки", ("sans-serif", 26).into_font())
-        .margin(30)
-        .x_label_area_size(50)
-        .y_label_area_size(70)
-        .build_cartesian_2d(x_range, y_range)?;
+        .margin(margin)
+        .build_cartesian_2d(x_range.clone(), y_range.clone())?;
+    chart.configure_mesh();
 
-    chart.configure_mesh().draw()?;
+    let coords: Vec<(f64,f64)> = lats.iter().zip(lons.iter())
+        .filter_map(|(a,b)| Some((b?, a?))).collect();
+    chart.draw_series(LineSeries::new(coords, BLUE.stroke_width(3)))?;
 
-    // Основная линия
-    let pts: Vec<(f64, f64)> = lons.iter().zip(lats.iter()).map(|(x, y)| (*x, *y)).collect();
-    chart.draw_series(LineSeries::new(pts, &BLUE))?;
+    let arrow_px = 20.0;
+    let arrow_len = arrow_px * upx;
 
-    // Сегменты маневров
-    if let Ok(mid_series) = maneuvers_df.column("maneuver_id")?.i32() {
-        for mid in mid_series.into_no_null_iter() {
-            if let Some(start) = maneuver_ids.iter().position(|&x| x == Some(mid)) {
-                if let Some(end) = maneuver_ids.iter().rposition(|&x| x == Some(mid)) {
-                    let seg: Vec<(f64, f64)> = (start..=end).map(|i| (lons[i], lats[i])).collect();
-                    chart.draw_series(LineSeries::new(seg, &RED))?;
-                }
+    for ((lat, lon), az) in lats.iter().zip(lons.iter()).zip(wind.iter()) {
+        if let (Some(lat), Some(lon), Some(az)) = (lat, lon, az) {
+            for seg in arrow_shape(lon, lat, az + 180.0, arrow_len) {
+                chart.draw_series(std::iter::once(
+                    PathElement::new(seg, RED.stroke_width(2))
+                ))?;
             }
         }
     }
 
-    // Центры + векторы
-    // === В plot_race_track: рисуем круг через chart ===
-    for i in 0..lons.len() {
-        if !maneuver_centers[i].is_empty() {
-            let (x, y) = (lons[i], lats[i]);
-            
-            // ✅ Круг через chart (координаты в данных, не в пикселях)
-            chart.draw_series(
-                std::iter::once((x, y))
-                    .map(|(x, y)| Circle::new((x, y), 7.0, RED.filled()))
-            )?;
-
-            // Векторы — оставляем как было (они уже через chart)
-            let rad = (azimuths[i] as f64).to_radians();
-            let scale = 0.0006_f64;
-            let dx = rad.sin() * scale;
-            let dy = rad.cos() * scale;
-            chart.draw_series(LineSeries::new(vec![(x, y), (x + dx, y + dy)], &GREEN))?;
-
-            let w_rad = ((wind_azimuths[i] as f64 + 180.0) % 360.0).to_radians();
-            let w_scale = (wind_speeds[i] as f64) * 0.00008;
-            let w_dx = w_rad.sin() * w_scale;
-            let w_dy = w_rad.cos() * w_scale;
-            let gray = RGBColor(128, 128, 128);
-            chart.draw_series(LineSeries::new(vec![(x, y), (x + w_dx, y + w_dy)], &gray))?;
+    for ((lat, lon), az) in lats.iter().zip(lons.iter()).zip(azimuths.iter()) {
+        if let (Some(lat), Some(lon), Some(az)) = (lat, lon, az) {
+            for seg in arrow_shape(lon, lat, az, arrow_len) {
+                chart.draw_series(std::iter::once(
+                    PathElement::new(seg, GREEN.stroke_width(2))
+                ))?;
+            }
         }
     }
+
+    draw_legend(
+        &root,
+        canvas_w,
+        vec![
+            ("Путь", BLUE.stroke_width(3), GraphElement::Line),
+            ("Направление ветра", RED.stroke_width(2), GraphElement::Arrow),
+            ("Курс", GREEN.stroke_width(2), GraphElement::Arrow),
+        ],
+    );
 
     root.present()?;
     Ok(())
 }
 
-pub fn plot_maneuver(
-    track_df: &DataFrame,
-    maneuver_id: i32,
-    maneuvers_df: &DataFrame,
-    output_path: &Path,
-) -> Result<()> {
-    let m_row = maneuvers_df.clone().lazy()
-        .filter(col("maneuver_id").eq(lit(maneuver_id)))
-        .collect()?;
+pub fn draw_maneuver(track: &DataFrame, output: &str) -> anyhow::Result<()> {
+    let lats = track.column("latitude")?.f64()?;
+    let lons = track.column("longitude")?.f64()?;
+    let wind = track.column("wind_azimuth")?.f64()?;
+    let centers = track.column("maneuver_center")?.str()?;
+    let azimuths = track.column("azimuth")?.f64()?;
 
-    let start_idx = m_row.column("maneuver_start")?.i64()?.get(0).unwrap_or(0) as usize;
-    let end_idx = m_row.column("maneuver_end")?.i64()?.get(0).unwrap_or(0) as usize;
-    let m_type = m_row.column("maneuver_type")?.str()?.get(0).unwrap_or("unknown");
-    let score = m_row.column("score")?.f32()?.get(0).unwrap_or(0.0);
-    let time_loss = m_row.column("time_loss")?.f32()?.get(0).unwrap_or(0.0);
-    let errors = m_row.column("error_codes")?.str()?.get(0).unwrap_or("").to_string();
+    let min_lat = lats.min().unwrap(); let max_lat = lats.max().unwrap();
+    let min_lon = lons.min().unwrap(); let max_lon = lons.max().unwrap();
 
-    let segment = track_df.slice(start_idx as i64, (end_idx - start_idx + 1) as usize);
-    let velocities = extract_f32(&segment, "velocity")?;
-    let azimuths = extract_f32(&segment, "azimuth")?;
-    let wind_azimuths = extract_f32(&segment, "wind_azimuth")?;
+    let (canvas_w, canvas_h, margin) = (2000, 2000, 20);
+    let plot_w = (canvas_w - 2*margin) as f64;
+    let plot_h = (canvas_h - 2*margin) as f64;
 
-    let x_range = 0f64..(velocities.len() as f64);
-    
-    // ✅ ИСПРАВЛЕНО: y_range должен быть f64, не f32
-    let y_max = velocities.iter().cloned().fold(0f32, f32::max) as f64 * 1.2;
-    let y_range = 0f64..y_max;
+    let (x_range, y_range, upx) = equal_scale_ranges(
+        min_lon, max_lon, min_lat, max_lat,
+        plot_w, plot_h,
+        1.1
+    );
 
-    let root = BitMapBackend::new(output_path, (1200, 600)).into_drawing_area();
+    let root = BitMapBackend::new(output, (canvas_w, canvas_h)).into_drawing_area();
     root.fill(&WHITE)?;
 
-    let title = format!("Маневр #{} ({})", maneuver_id, if m_type == "tack" { "оверштаг" } else { "фордевинд" });
     let mut chart = ChartBuilder::on(&root)
-        .caption(&title, ("sans-serif", 20).into_font())
-        .margin(30)
-        .x_label_area_size(40)
-        .y_label_area_size(50)
-        .build_cartesian_2d(x_range, y_range)?;
+        .margin(margin)
+        .build_cartesian_2d(x_range.clone(), y_range.clone())?;
+    chart.configure_mesh();
 
-    chart.configure_mesh().x_desc("Точка").y_desc("Скорость").draw()?;
+    let coords: Vec<(f64,f64)> = lats.iter().zip(lons.iter())
+        .filter_map(|(a,b)| Some((b?, a?))).collect();
+    chart.draw_series(LineSeries::new(coords, BLUE.stroke_width(3)))?;
 
-    // Скорость: ВСЕ координаты — (f64, f64)
-    let speed_data: Vec<(f64, f64)> = velocities.iter()
-        .enumerate()
-        .map(|(i, &v)| (i as f64, v as f64))
-        .collect();
-    chart.draw_series(LineSeries::new(speed_data.clone(), &BLUE))?;
-    chart.draw_series(AreaSeries::new(speed_data, 0.0, &BLUE.mix(0.2)))?;
+    let circle_px = 60.0;
+    let circle_r = circle_px * upx;
+    for ((lat, lon), center) in lats.iter().zip(lons.iter()).zip(centers.iter()) {
+        if let (Some(lat), Some(lon), Some(c)) = (lat, lon, center) {
+            if c == "tack" || c == "gybe" {
+                let verts = if c == "tack" {
+                    triangle_up(lon, lat, circle_r)
+                } else {
+                    triangle_down(lon, lat, circle_r)
+                };
 
-    // Мин. скорость
-    if let Some((idx, min_v)) = velocities.iter().enumerate().min_by(|a, b| a.1.partial_cmp(b.1).unwrap()) {
-        // ✅ ИСПРАВЛЕНО: размер круга — 6.0 (f64), не 6i32
-        chart.draw_series(vec![Circle::new((idx as f64, *min_v as f64), 6.0, RED.filled())])?;
+                chart.draw_series(std::iter::once(
+                    Polygon::new(verts, maneuver_color(c).filled())
+                ))?;
+            }
+        }
     }
 
-    // Векторы: все координаты — (f64, f64)
-    for i in (0..velocities.len()).step_by(4) {
-        let bx = i as f64;
-        let by = velocities[i] as f64;
-        let rad = (azimuths[i] as f64).to_radians();
-        chart.draw_series(LineSeries::new(vec![(bx, by), (bx + rad.sin()*0.25, by + rad.cos()*0.25)], &GREEN)).ok();
-        let w_rad = ((wind_azimuths[i] as f64 + 180.0) % 360.0).to_radians();
-        let gray = RGBColor(128, 128, 128);
-        chart.draw_series(LineSeries::new(vec![(bx, by), (bx + w_rad.sin()*0.15, by + w_rad.cos()*0.15)], &gray)).ok();
+    let arrow_px = 70.0;
+    let arrow_len = arrow_px * upx;
+
+    for ((lat, lon), az) in lats.iter().zip(lons.iter()).zip(wind.iter()) {
+        if let (Some(lat), Some(lon), Some(az)) = (lat, lon, az) {
+            for seg in arrow_shape(lon, lat, az + 180.0, arrow_len) {
+                chart.draw_series(std::iter::once(
+                    PathElement::new(seg, RED.stroke_width(5))
+                ))?;
+            }
+        }
     }
 
-    // Текст
-    let font = ("sans-serif", 12).into_font();
-    root.draw(&Text::new(format!("Score: {:.1} | Потеря: {:.2}с", score, time_loss), (20, 20), font))?;
-    if !errors.is_empty() {
-        let red_font = ("sans-serif", 12).into_font().color(&RED);
-        root.draw(&Text::new(format!("⚠ {}", errors), (20, 40), red_font))?;
+    for ((lat, lon), az) in lats.iter().zip(lons.iter()).zip(azimuths.iter()) {
+        if let (Some(lat), Some(lon), Some(az)) = (lat, lon, az) {
+            for seg in arrow_shape(lon, lat, az, arrow_len) {
+                chart.draw_series(std::iter::once(
+                    PathElement::new(seg, GREEN.stroke_width(5))
+                ))?;
+            }
+        }
     }
+
+    draw_legend(
+        &root,
+        canvas_w,
+        vec![
+            ("Путь", BLUE.stroke_width(3), GraphElement::Line),
+            ("Поворот оверштаг", maneuver_color("tack").filled(), GraphElement::TriangleUp),
+            ("Поворот фордевинд", maneuver_color("gybe").filled(), GraphElement::TriangleDown),
+            ("Направление ветра", RED.stroke_width(5), GraphElement::Arrow),
+            ("Курс", GREEN.stroke_width(5), GraphElement::Arrow),
+        ],
+    );
 
     root.present()?;
     Ok(())
+}
+
+pub fn generate_all_plots(
+    track_df: &DataFrame,
+    maneuvers_df: &DataFrame,
+    output_dir: &Path,
+) -> Result<()> {
+    fs::create_dir_all(output_dir)?;
+
+    let full_track_path = output_dir.join("full_track.png");
+    draw_full_track(
+        track_df,
+        full_track_path.to_str().unwrap(),
+    )?;
+
+    let maneuver_ids = unique_maneuver_ids(maneuvers_df)?;
+
+    for maneuver_id in maneuver_ids {
+        let segment = maneuver_track_segment(track_df, maneuver_id)?;
+
+        if segment.height() == 0 {
+            continue;
+        }
+
+        let file_name = format!("maneuver_{}.png", maneuver_id);
+        let output_path = output_dir.join(file_name);
+
+        draw_maneuver(
+            &segment,
+            output_path.to_str().unwrap(),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn unique_maneuver_ids(maneuvers_df: &DataFrame) -> PolarsResult<Vec<u32>> {
+    Ok(
+        maneuvers_df
+            .column("maneuver_id")?
+            .u32()?
+            .into_no_null_iter()
+            .collect()
+    )
+}
+
+fn maneuver_track_segment(
+    track_df: &DataFrame,
+    maneuver_id: u32,
+) -> PolarsResult<DataFrame> {
+    track_df
+        .clone()
+        .lazy()
+        .filter(col("maneuver_id").eq(lit(maneuver_id)))
+        .collect()
 }

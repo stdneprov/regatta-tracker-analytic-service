@@ -1,13 +1,15 @@
 use anyhow::Result;
-use tracing::{info};
 use polars::prelude::*;
 use std::io::{BufReader, Cursor};
 use chrono::{DateTime, Utc};
 use gpx::{read, Gpx, TrackSegment, Time};
 use std::f64::consts::PI;
+use std::path::Path;
 
 use crate::wind_api::{WindData, WindService};
-use crate::reporter;
+use crate::graph_plotter;
+use crate::html_report;
+use crate::pdf_generator;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SimpleKalman {
@@ -76,7 +78,7 @@ pub struct AzimuthKalman {
     x: f64,
     p: f64,
     q: f64,
-    r: f64,          // Шум измерения (точность GPS/датчика)
+    r: f64,
     initialized: bool,
 }
 
@@ -88,7 +90,7 @@ impl AzimuthKalman {
     #[inline]
     pub fn step(&mut self, measurement: Option<f64>) -> Option<f64> {
         match measurement {
-            None => self.initialized.then_some(self.x), // Храним последнюю валидную оценку
+            None => self.initialized.then_some(self.x),
             Some(m) => {
                 let m_wrapped = wrap_360(m);
                 if !self.initialized {
@@ -232,7 +234,7 @@ pub fn segment_maneuvers_adaptive(
     let mut maneuver_types: Vec<Option<String>> = vec![None; n];
 
     for (seg_idx, seg) in segments.iter().enumerate() {
-        if seg.start > seg.end { continue; } // сегмент схлопнулся (обработан фильтром ниже)
+        if seg.start > seg.end { continue; }
         let uid = (seg_idx + 1) as u32;
         for i in seg.start..=seg.end {
             maneuver_ids[i] = Some(uid);
@@ -277,7 +279,7 @@ fn compute_base_vmg(center: usize, vmg: &Float64Chunked, lookback: usize) -> f64
         .filter_map(|i| vmg.get(i).map(|v| v.abs()))
         .collect();
     if vals.len() < 3 {
-        return 1.0; // fallback
+        return 1.0;
     }
     vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
     vals[vals.len() / 2]
@@ -387,7 +389,6 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
         Some(result_df.column("heel")?.f64()?) 
     } else { None };
 
-    // Массивы для сложных метрик
     let mut recovery_times = Vec::with_capacity(n_maneuvers);
     let mut azimuth_deltas = Vec::with_capacity(n_maneuvers);
     let mut vmg_losses = Vec::with_capacity(n_maneuvers);
@@ -398,14 +399,12 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
     let mut scores = Vec::with_capacity(n_maneuvers);
     let mut max_heels = Vec::with_capacity(n_maneuvers);
 
-    // Ссылки на агрегированные колонки
     let starts = summary.column("maneuver_start")?.u32()?;
     let ends = summary.column("maneuver_end")?.u32()?;
     let durations = summary.column("maneuver_duration")?.f64()?;
     let entry_spd = summary.column("entry_speed")?.f64()?;
     let min_spd = summary.column("min_speed")?.f64()?;
     let entry_twa = summary.column("entry_twa")?.f64()?;
-    let exit_twa = summary.column("exit_twa")?.f64()?;
     let vmg_start = summary.column("vmg_start")?.f64()?;
     let vmg_min = summary.column("vmg_min")?.f64()?;
     let az_start = summary.column("azimuth_start")?.f64()?;
@@ -419,7 +418,6 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
         let e_spd = entry_spd.get(i).unwrap_or(0.0);
         let m_spd = min_spd.get(i).unwrap_or(0.0);
         let e_twa = entry_twa.get(i).unwrap_or(0.0);
-        let x_twa = exit_twa.get(i).unwrap_or(0.0);
         let v_start = vmg_start.get(i).unwrap_or(0.0);
         let v_min = vmg_min.get(i).unwrap_or(0.0);
         let a_start = az_start.get(i).unwrap_or(0.0);
@@ -511,7 +509,7 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
 
 pub fn add_tacking_id_column(
     df: &DataFrame,
-    max_gap_rows: usize,  // макс. количество строк разрыва между таками в одной лавировке
+    max_gap_rows: usize,
 ) -> PolarsResult<DataFrame> {
     let n = df.height();
     if n == 0 {
@@ -520,7 +518,6 @@ pub fn add_tacking_id_column(
 
     let seg_types = df.column("maneuver_segment_type")?.str()?;
     
-    // Собираем индексы всех строк, которые являются таками
     let tack_rows: Vec<usize> = seg_types
         .into_iter()
         .enumerate()
@@ -531,14 +528,12 @@ pub fn add_tacking_id_column(
         return add_null_tacking_column(df);
     }
 
-    // Группируем последовательные таки с учётом допустимого разрыва
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut current_group = vec![tack_rows[0]];
     
     for &idx in tack_rows.iter().skip(1) {
         let prev = *current_group.last().unwrap();
-        // Если разрыв <= max_gap_rows — продолжаем текущую лавировку
-        // +1 потому что индексы идут подряд: 10,11,12 → разрыв 1 между 10 и 11
+        
         if idx - prev <= max_gap_rows + 1 {
             current_group.push(idx);
         } else {
@@ -550,18 +545,15 @@ pub fn add_tacking_id_column(
         groups.push(current_group);
     }
 
-    // Создаём результат: для каждой строки — либо ID лавировки, либо None
     let mut tacking_ids: Vec<Option<u32>> = vec![None; n];
     
     for (leg_id, group) in groups.iter().enumerate() {
         if group.is_empty() { continue; }
         
-        let leg_num = (leg_id + 1) as u32; // нумерация с 1
+        let leg_num = (leg_id + 1) as u32;
         let start = *group.first().unwrap();
         let end = *group.last().unwrap();
         
-        // Заполняем ВСЕ строки в диапазоне [start, end], а не только сами таки
-        // Это захватывает промежуточные данные между оверштагами внутри лавировки
         for i in start..=end {
             tacking_ids[i] = Some(leg_num);
         }
@@ -601,39 +593,32 @@ pub fn analyze_tacking_periods(
         return Ok(empty_tacking_summary());
     }
 
-    // Группируем по tacking_id и считаем агрегаты
     let summary = df_tacking
         .lazy()
         .group_by([col("tacking_id")])
         .agg([
-            // Временные метки и индексы
             col("row_idx").first().alias("tacking_start"),
             col("row_idx").last().alias("tacking_end"),
             ((col("timestamps_millis").last() - col("timestamps_millis").first()).cast(DataType::Float64) / lit(1000.0))
                 .alias("tacking_duration"),
             
-            // Скоростные метрики
             col("vmg").mean().alias("vmg_avg"),
             col("velocity").mean().alias("speed_avg"),
             
-            // Количество таков в периоде
             col("maneuver_segment_type")
                 .filter(col("maneuver_segment_type").eq(lit("tack")))
                 .count()
                 .cast(DataType::UInt32)
                 .alias("tack_count"),
             
-            // Угол атаки: средний |TWA| в периоде
             col("twa").abs().mean().alias("attack_angle"),
             
-            // Для расчёта потери расстояния
             col("velocity").sum().alias("total_speed_sum"),
             col("vmg").sum().alias("total_vmg_sum"),
             col("timestamps_millis").count().alias("point_count"),
         ])
         .collect()?;
 
-    // Пост-обработка: расчёт distance_loss_per_tack
     let mut result = summary;
     
     let total_speed = result.column("total_speed_sum")?.f64()?;
@@ -648,13 +633,11 @@ pub fn analyze_tacking_periods(
             let cnt = point_count.get(i)? as f64;
             let tacks = tack_count.get(i)?.max(1) as f64;
             
-            // Потеря = (speed_avg - vmg_avg) * dt / tacks
             let loss = ((spd - vmg) / cnt).max(0.0) / tacks;
             Some(loss)
         })
         .collect();
     
-    // Удаляем временные колонки
     result.drop_in_place("total_speed_sum")?;
     result.drop_in_place("total_vmg_sum")?;
     result.drop_in_place("point_count")?;
@@ -664,7 +647,6 @@ pub fn analyze_tacking_periods(
         distance_loss,
     ))?;
 
-    // Финальный отбор колонок в нужном порядке (через lazy, т.к. select требует выражений)
     result
         .lazy()
         .sort(
@@ -699,7 +681,6 @@ fn empty_tacking_summary() -> DataFrame {
     ].unwrap()
 }
 
-/// Анализирует весь трек и возвращает итоговую сводную строку
 pub fn analyze_track_summary(
     track_df: &DataFrame,
     maneuvers_df: &DataFrame,
@@ -708,23 +689,19 @@ pub fn analyze_track_summary(
         return Ok(empty_track_summary());
     }
 
-    // Базовые метрики из трека
     let timestamps = track_df.column("timestamps_millis")?.i64()?;
     let velocity = track_df.column("velocity")?.f64()?;
     let vmg = track_df.column("vmg")?.f64()?;
     let latitude = track_df.column("latitude")?.f64()?;
     let longitude = track_df.column("longitude")?.f64()?;
     
-    // ⏱ Время от старта до финиша
     let start_ts = timestamps.iter().flatten().min().unwrap_or(0);
     let end_ts = timestamps.iter().flatten().max().unwrap_or(0);
     let elapsed_time = ((end_ts - start_ts) as f64 / 1000.0).max(0.0);
     
-    // 📊 Средняя скорость и VMG
     let speed_avg = velocity.mean().unwrap_or(0.0);
     let vmg_avg = vmg.mean().unwrap_or(0.0);
     
-    // 📈 Медиана скорости и VMG
     let mut speed_vals: Vec<f64> = velocity.into_iter().flatten().collect();
     let mut vmg_vals: Vec<f64> = vmg.into_iter().flatten().collect();
     speed_vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -732,7 +709,6 @@ pub fn analyze_track_summary(
     let speed_mean = if speed_vals.is_empty() { 0.0 } else { speed_vals[speed_vals.len() / 2] };
     let vmg_mean = if vmg_vals.is_empty() { 0.0 } else { vmg_vals[vmg_vals.len() / 2] };
     
-    // 🗺 Пройденное расстояние (сумма всех сегментов по Haversine)
     let earth_radius = 6371000.0;
     let deg_to_rad = std::f64::consts::PI / 180.0;
     
@@ -752,7 +728,6 @@ pub fn analyze_track_summary(
         }
     }
     
-    // 🎯 Прямое расстояние от старта до финиша (по хорде)
     let path = if let (Some(lat_start), Some(lon_start), Some(lat_end), Some(lon_end)) = 
         (latitude.first(), longitude.first(), latitude.last(), longitude.last()) 
     {
@@ -765,7 +740,6 @@ pub fn analyze_track_summary(
         0.0
     };
     
-    // 🔄 Метрики из таблицы маневров
     let mut tacks_count = 0u32;
     let mut gybes_count = 0u32;
     let mut tack_scores: Vec<f64> = Vec::new();
@@ -813,7 +787,6 @@ pub fn analyze_track_summary(
         }
     }
     
-    // 🧮 Медианные оценки
     let median_score = |mut scores: Vec<f64>| -> Option<f64> {
         if scores.is_empty() { return None; }
         scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -829,7 +802,6 @@ pub fn analyze_track_summary(
     let gybe_score = median_score(gybe_scores);
     let maneuvers_score = median_score(all_scores);
     
-    // 📋 Формируем итоговую строку
     let summary = df![
         "ellapsed_time" => vec![elapsed_time],
         "lost_on_maneuvers" => vec![lost_on_maneuvers],
@@ -837,8 +809,8 @@ pub fn analyze_track_summary(
         "vmg_avg" => vec![vmg_avg],
         "speed_mean" => vec![speed_mean],
         "vmg_mean" => vec![vmg_mean],
-        "path" => vec![path],              // прямое расстояние старт→финиш
-        "distance" => vec![total_distance], // фактический пройденный путь
+        "path" => vec![path],
+        "distance" => vec![total_distance],
         "tacks" => vec![tacks_count],
         "gybes" => vec![gybes_count],
         "tack_score" => vec![tack_score],
@@ -875,7 +847,7 @@ pub async fn process_gpx_data(
     gpx_bytes: &[u8], 
     wind_service: Option<&WindService>,
     wind_sample_count: usize,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
     let reader = BufReader::new(Cursor::new(gpx_bytes));
     let gpx: Gpx = read(reader)?;
     let segment: &TrackSegment = &gpx.tracks[0].segments[0];
@@ -1100,7 +1072,7 @@ pub async fn process_gpx_data(
         ])
         .collect()?;
 
-    info!("Calculated\n");
+    println!("Calculated\n");
 
     let seg_params = ManeuverSegmentParams {
         yaw_rate_threshold: 0.15,
@@ -1164,6 +1136,23 @@ pub async fn process_gpx_data(
     // let debug_path = "./debug.pdf";
     // tokio::fs::write(debug_path, &pdf_bytes).await
     // .map_err(|e| anyhow::anyhow!("Failed to save intermediate PDF to {}: {}", debug_path, e))?;
-    reporter::generate_hello_pdf()?;
-    Ok((track_buf, maneuvers_buf, tacking_periods_buf, track_summary_buf))
+
+    println!("Graph plotting...");
+    graph_plotter::generate_all_plots(
+        &result_df.clone(),
+        &maneuvers_df.clone(),
+        Path::new("output/plots"),
+    )?;
+
+    println!("HTML generation...");
+    html_report::generate_report_from_dataframes(&maneuvers_df.clone(), &track_summary_df.clone(), Path::new("output/plots"))?;
+    println!("PDF generation...");
+    let pdf: Vec<u8> = pdf_generator::generate_pdf_from_html(
+        "output/plots/report.html",
+        "output/plots/report.pdf",
+    )?;
+
+    tokio::fs::remove_dir_all("output").await?;
+
+    Ok((track_buf, maneuvers_buf, tacking_periods_buf, track_summary_buf, pdf))
 }

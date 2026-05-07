@@ -9,21 +9,17 @@ pub struct S3Service {
 
 impl S3Service {
     pub async fn new(region: String, endpoint: Option<String>) -> Result<Self> {
-        // 1. Загружаем общую конфигурацию
         let sdk_config = defaults(BehaviorVersion::latest())
             .region(Region::new(region))
             .load()
             .await;
         
-        // 2. Создаём S3-конфиг через Builder::from()
         let s3_config = if let Some(endpoint_url) = endpoint {
-            // С кастомным endpoint + path-style (для MinIO/LocalStack)
             aws_sdk_s3::config::Builder::from(&sdk_config)
                 .endpoint_url(endpoint_url)
                 .force_path_style(true)
                 .build()
         } else {
-            // Стандартный режим (AWS S3)
             aws_sdk_s3::config::Builder::from(&sdk_config)
                 .build()
         };
