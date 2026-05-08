@@ -29,6 +29,9 @@ pub struct Worker {
     channel: lapin::Channel,
     s3: S3Service,
     wind: WindService,
+    tasks_queue: String,
+    notifications_queue: String,
+    notifications_exchange: String,
 }
 
 impl Worker {
@@ -39,6 +42,9 @@ impl Worker {
             env::var("RABBITMQ_PASS").unwrap_or_else(|_| "admin123".into()),
             env::var("RABBITMQ_HOST").unwrap_or_else(|_| "rabbitmq".into()),
         );
+        let tasks_queue = env::var("TASKS_QUEUE").unwrap_or_else(|_| "tasks_queue".into());
+        let notifications_queue = env::var("NOTIFICATIONS_QUEUE").unwrap_or_else(|_| "notifications_queue".into());
+        let notifications_exchange = env::var("NOTIFICATIONS_EXCHANGE").unwrap_or_else(|_| "notifications_exchange".into());
         let conn = Connection::connect(&uri, ConnectionProperties::default()).await?;
         let channel = conn.create_channel().await?;
         channel.basic_qos(1, BasicQosOptions::default()).await?;
@@ -48,12 +54,12 @@ impl Worker {
         let s3 = S3Service::new(region, endpoint).await?;
         let wind = WindService::new();
 
-        Ok(Self { channel, s3, wind })
+        Ok(Self { channel, s3, wind, tasks_queue, notifications_queue, notifications_exchange })
     }
 
     pub async fn start(&self) -> Result<()> {
         let mut consumer: Consumer = self.channel
-            .basic_consume("tasks_queue", "gpx_worker", BasicConsumeOptions::default(), FieldTable::default())
+            .basic_consume(&self.tasks_queue, "gpx_worker", BasicConsumeOptions::default(), FieldTable::default())
             .await?;
 
         info!("Worker started");
@@ -88,8 +94,9 @@ impl Worker {
 
     async fn handle_task(&self, task: TaskMessage) -> Result<()> {
         let input_bucket = "gpx-files";
-        let output_bucket = "csv-reports";
+        let csv_bucket = "csv-reports";
         let input_folder = format!("race_{}/", task.n);
+        let pdf_bucket = "pdf-reports";
 
         let tracks = self.s3.list_file_keys(&input_bucket, &input_folder, false).await?;
         
@@ -118,11 +125,11 @@ impl Worker {
             let report_key = format!("race_{}/report_{}.pdf", task.n, user_id);
 
 
-            let pdf_bucket = "pdf-reports";
-            self.s3.upload(&output_bucket, &track_key, &csv_track, "text/csv").await?;
-            self.s3.upload(&output_bucket, &tacking_periods_key, &csv_tacking_periods, "text/csv").await?;
-            self.s3.upload(&output_bucket, &maneuvers_key, &csv_maneuvers, "text/csv").await?;
-            self.s3.upload(&output_bucket, &track_summary_key, &csv_track_summary, "text/csv").await?;
+            
+            self.s3.upload(&csv_bucket, &track_key, &csv_track, "text/csv").await?;
+            self.s3.upload(&csv_bucket, &tacking_periods_key, &csv_tacking_periods, "text/csv").await?;
+            self.s3.upload(&csv_bucket, &maneuvers_key, &csv_maneuvers, "text/csv").await?;
+            self.s3.upload(&csv_bucket, &track_summary_key, &csv_track_summary, "text/csv").await?;
             self.s3.upload(&pdf_bucket, &report_key, &pdf_report, "application/pdf").await?;
         }
         
@@ -144,17 +151,17 @@ impl Worker {
         let body = serde_json::to_vec(&msg)?;
         
         self.channel
-            .basic_publish(
-                "notifications_exchange",
-                "",
-                BasicPublishOptions::default(),
-                &body,
-                BasicProperties::default()
-                    .with_delivery_mode(2)
-                    .with_correlation_id(n.to_string().into()),
-            )
-            .await?
-            .await?;
+        .basic_publish(
+            &self.notifications_exchange,
+            &self.notifications_queue,
+            BasicPublishOptions::default(),
+            &body,
+            BasicProperties::default()
+                .with_delivery_mode(2)
+                .with_correlation_id(n.to_string().into()),
+        )
+        .await?
+        .await?;
         Ok(())
     }
 }

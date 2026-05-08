@@ -56,6 +56,9 @@
 | `AWS_ENDPOINT_URL` | *(не задано)* | Кастомный эндпоинт S3 (MinIO, LocalStack) |
 | `AWS_ACCESS_KEY_ID` | *(по умолчанию SDK)* | AWS Access Key |
 | `AWS_SECRET_ACCESS_KEY` | *(по умолчанию SDK)* | AWS Secret Key |
+| `TASKS_QUEUE` | `tasks_queue` | Очередь задач |
+| `NOTIFICATIONS_QUEUE` | `notifications_queue` | Очередь уведомлений |
+| `NOTIFICATIONS_EXCHANGE` | *пустая строка* | Exchange уведомлений |
 
 
 ### Формат сообщений RabbitMQ
@@ -65,7 +68,7 @@
 ```
 `n` — ID гонки. Воркер ожидает файлы по пути `gpx-files/race_{n}/user_{id}.gpx`.
 
-**Exchange уведомлений (`notifications_exchange`)**
+**Очередь уведомлений (`notifications_queue`)**
 ```json
 {
   "n": 12345,
