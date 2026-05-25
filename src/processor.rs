@@ -1,5 +1,6 @@
 use anyhow::Result;
 use polars::prelude::*;
+use polars::lazy::dsl::col;
 use std::io::{BufReader, Cursor};
 use chrono::{DateTime, Utc};
 use gpx::{read, Gpx, TrackSegment, Time};
@@ -148,30 +149,24 @@ fn get_time_millis(time: Option<Time>) -> Option<i64> {
 
 #[derive(Debug, Clone)]
 pub struct ManeuverSegmentParams {
-    pub yaw_rate_threshold: f64,
-    pub vmg_drop_threshold: f64,
-    pub vmg_base_lookback: usize,
-    pub max_consecutive_gaps: usize,
-    pub max_expansion: usize,
-    pub min_segment_length: usize,
-    pub min_center_gap: usize,
+    pub half_window: usize,
+    pub min_apex_gap: usize,
+    pub turn_snap_tolerance: usize,
+    pub allow_fallback: bool,
 }
 
 impl Default for ManeuverSegmentParams {
     fn default() -> Self {
         Self {
-            yaw_rate_threshold: 0.2,
-            vmg_drop_threshold: 0.6,
-            vmg_base_lookback: 25,
-            max_consecutive_gaps: 2,
-            max_expansion: 80,
-            min_segment_length: 4,
-            min_center_gap: 3,
+            half_window: 5,
+            min_apex_gap: 12,
+            turn_snap_tolerance: 1,
+            allow_fallback: true,
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Segment {
     start: usize,
     end: usize,
@@ -189,160 +184,198 @@ pub fn segment_maneuvers_adaptive(
     }
 
     let mc_col = df.column("maneuver_center")?.str()?;
-    let yaw_rate_col = df.column("yaw_rate")?.f64()?;
-    let vmg_col = df.column("vmg")?.f64()?;
+    let turn_col = df.column("turn").ok().and_then(|c| c.i32().ok());
 
-    let mut centers: Vec<(usize, String)> = Vec::new();
-    let mut last_idx: Option<usize> = None;
-    for (i, val) in mc_col.into_iter().enumerate() {
+    let turn_indices: Vec<usize> = match turn_col {
+        Some(tc) => tc
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.filter(|&x| x == 1).map(|_| i))
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let mut aligned_centers: Vec<(usize, String)> = Vec::new();
+    let mut turn_ptr = 0;
+    let mut last_used_apex: Option<usize> = None;
+
+    for (c_idx, val) in mc_col.into_iter().enumerate() {
         if let Some(t) = val {
-            if last_idx.map_or(true, |prev| i - prev >= params.min_center_gap) {
-                centers.push((i, t.to_string()));
-                last_idx = Some(i);
+            let mut used_apex: Option<usize> = None;
+            
+            if turn_ptr < turn_indices.len() {
+                while turn_ptr + 1 < turn_indices.len()
+                    && turn_indices[turn_ptr + 1] <= c_idx + params.turn_snap_tolerance
+                {
+                    turn_ptr += 1;
+                }
+
+                let t_idx = turn_indices[turn_ptr];
+                let dist = (t_idx as isize - c_idx as isize).unsigned_abs();
+
+                if dist <= params.turn_snap_tolerance {
+                    if last_used_apex.map_or(true, |prev| t_idx - prev >= params.min_apex_gap) {
+                        used_apex = Some(t_idx);
+                    }
+                }
             }
+
+            let final_center = if let Some(apex) = used_apex {
+                apex
+            } else if params.allow_fallback {
+                if last_used_apex.map_or(true, |prev| c_idx - prev >= params.min_apex_gap) {
+                    c_idx
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+
+            aligned_centers.push((final_center, t.to_string()));
+            last_used_apex = Some(final_center);
         }
     }
-    if centers.is_empty() {
+
+    if aligned_centers.is_empty() {
         return add_null_columns(df, n);
     }
 
-    let mut segments: Vec<Segment> = Vec::with_capacity(centers.len());
-    for (idx, m_type) in &centers {
-        let base_vmg = compute_base_vmg(*idx, vmg_col, params.vmg_base_lookback);
-        let (raw_start, raw_end) = expand_boundaries(
-            *idx, yaw_rate_col, vmg_col, base_vmg, n, &params,
-        );
+    let mut segments: Vec<Segment> = Vec::with_capacity(aligned_centers.len());
+    for (center, m_type) in &aligned_centers {
+        let start = center.saturating_sub(params.half_window);
+        let end = (*center + params.half_window).min(n - 1);
+
         segments.push(Segment {
-            start: raw_start.min(*idx),
-            end: raw_end.max(*idx),
-            center: *idx,
+            start,
+            end,
+            center: *center,
             m_type: m_type.clone(),
         });
     }
 
-    for i in 0..segments.len().saturating_sub(1) {
-        let mid = (segments[i].center + segments[i + 1].center) / 2;
-        if segments[i].end > mid {
-            segments[i].end = mid;
-        }
-        if segments[i + 1].start <= mid {
-            segments[i + 1].start = mid + 1;
-        }
-    }
-
     let mut maneuver_ids: Vec<Option<u32>> = vec![None; n];
     let mut maneuver_types: Vec<Option<String>> = vec![None; n];
+    let mut next_id = 1u32;
 
-    for (seg_idx, seg) in segments.iter().enumerate() {
+    for seg in &segments {
         if seg.start > seg.end { continue; }
-        let uid = (seg_idx + 1) as u32;
+
+        let uid = next_id;
+        next_id += 1;
         for i in seg.start..=seg.end {
             maneuver_ids[i] = Some(uid);
             maneuver_types[i] = Some(seg.m_type.clone());
         }
     }
 
-    let mut counts = vec![0usize; segments.len()];
-    for &id_opt in &maneuver_ids {
-        if let Some(id) = id_opt {
-            counts[(id - 1) as usize] += 1;
-        }
-    }
-    for (i, &count) in counts.iter().enumerate() {
-        if count < params.min_segment_length {
-            let uid = (i + 1) as u32;
-            for j in 0..n {
-                if maneuver_ids[j] == Some(uid) {
-                    maneuver_ids[j] = None;
-                    maneuver_types[j] = None;
-                }
-            }
-        }
-    }
-
     let mut df_out = df.clone();
-    df_out.with_column(Series::new(
-        PlSmallStr::from_static("maneuver_id"),
-        maneuver_ids,
-    ))?;
-    df_out.with_column(Series::new(
-        PlSmallStr::from_static("maneuver_segment_type"),
-        maneuver_types,
-    ))?;
-
+    df_out.with_column(Series::new(PlSmallStr::from_static("maneuver_id"), maneuver_ids))?;
+    df_out.with_column(Series::new(PlSmallStr::from_static("maneuver_segment_type"), maneuver_types))?;
     Ok(df_out)
-}
-
-fn compute_base_vmg(center: usize, vmg: &Float64Chunked, lookback: usize) -> f64 {
-    let start = center.saturating_sub(lookback);
-    let mut vals: Vec<f64> = (start..center)
-        .filter_map(|i| vmg.get(i).map(|v| v.abs()))
-        .collect();
-    if vals.len() < 3 {
-        return 1.0;
-    }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    vals[vals.len() / 2]
-}
-
-fn expand_boundaries(
-    center: usize,
-    yaw_rate: &Float64Chunked,
-    vmg: &Float64Chunked,
-    base_vmg: f64,
-    n: usize,
-    params: &ManeuverSegmentParams,
-) -> (usize, usize) {
-    let is_active = |idx: usize| -> bool {
-        let yaw = yaw_rate.get(idx).unwrap_or(0.0).abs();
-        if yaw >= params.yaw_rate_threshold {
-            return true;
-        }
-        if let Some(v) = vmg.get(idx) {
-            if v.abs() / base_vmg.max(0.01) < params.vmg_drop_threshold {
-                return true;
-            }
-        }
-        false
-    };
-
-    let mut start = center;
-    let mut gaps = 0;
-    for i in (0..center).rev() {
-        if center - i > params.max_expansion { break; }
-        if is_active(i) { start = i; gaps = 0; }
-        else { gaps += 1; if gaps > params.max_consecutive_gaps { break; } }
-    }
-
-    let mut end = center;
-    gaps = 0;
-    for i in (center + 1)..n {
-        if i - center > params.max_expansion { break; }
-        if is_active(i) { end = i; gaps = 0; }
-        else { gaps += 1; if gaps > params.max_consecutive_gaps { break; } }
-    }
-
-    (start, end)
 }
 
 fn add_null_columns(df: &DataFrame, n: usize) -> PolarsResult<DataFrame> {
     let mut df_out = df.clone();
-    df_out.with_column(Series::new(
-        PlSmallStr::from_static("maneuver_id"),
-        vec![None::<u32>; n],
-    ))?;
-    df_out.with_column(Series::new(
-        PlSmallStr::from_static("maneuver_segment_type"),
-        vec![None::<String>; n],
-    ))?;
+    df_out.with_column(Series::new(PlSmallStr::from_static("maneuver_id"), vec![None::<u32>; n]))?;
+    df_out.with_column(Series::new(PlSmallStr::from_static("maneuver_segment_type"), vec![None::<String>; n]))?;
     Ok(df_out)
 }
 
-pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
+#[derive(Debug, Clone)]
+pub struct MarkArea {
+    pub center: Option<(f64, f64)>, // (lat, lon) в радианах или градусах — как у тебя сейчас
+    pub radius_m: Option<f64>,
+}
+
+fn mark_center(df: &DataFrame) -> Option<(f64, f64)> {
+    if df.height() == 0 {
+        return None;
+    }
+
+    let lat = df
+        .column("lat_max_curvetive").ok()?
+        .f64().ok()?
+        .mean()?;
+
+    let lon = df
+        .column("lon_max_curvetive").ok()?
+        .f64().ok()?
+        .mean()?;
+
+    Some((lat, lon))
+}
+
+fn compute_mark_validity(
+    df: &DataFrame,
+    center: Option<(f64, f64)>,
+    earth_radius: f64,
+) -> PolarsResult<(DataFrame, Option<f64>)> {
+
+    let Some((lat_c, lon_c)) = center else {
+        let out = df.clone().lazy()
+            .select([
+                col("maneuver_id"),
+                lit(false).alias("valid_mark"),
+            ])
+            .collect()?;
+        return Ok((out, None));
+    };
+
+    let df_dist = df.clone().lazy()
+        .with_columns([
+            (col("lat_max_curvetive") * lit(PI / 180.0)).alias("lat"),
+            (col("lon_max_curvetive") * lit(PI / 180.0)).alias("lon"),
+        ])
+        .with_columns([
+            (col("lat") - lit(lat_c.to_radians())).alias("dlat"),
+            (col("lon") - lit(lon_c.to_radians())).alias("dlon"),
+        ])
+        .with_columns([
+            (
+                (col("dlat") / lit(2.0)).sin().pow(lit(2.0)) +
+                lit(lat_c.to_radians()).cos() *
+                col("lat").cos() *
+                (col("dlon") / lit(2.0)).sin().pow(lit(2.0))
+            ).alias("a")
+        ])
+        .with_column(
+            (lit(2.0) * lit(earth_radius) * col("a").sqrt().arcsin())
+                .alias("distance")
+        )
+        .collect()?;
+
+    let radius = df_dist
+        .column("distance")?
+        .f64()?
+        .quantile(0.8, QuantileMethod::Nearest)?;
+
+    let out = df_dist.lazy()
+        .with_column(
+            col("distance").lt(lit(radius.unwrap_or(0.0))).alias("valid_mark")
+        )
+        .select([
+            col("maneuver_id"),
+            lit(true).alias("valid_mark"),
+        ])
+        .collect()?;
+
+    Ok((out, radius))
+}
+
+pub fn analyze_maneuvers(
+    result_df: &DataFrame,
+) -> PolarsResult<(DataFrame, MarkArea, MarkArea)> {
     let n_total = result_df.height();
     if n_total == 0 {
-        return Ok(DataFrame::empty());
+        return Ok((
+            DataFrame::empty(),
+            MarkArea { center: None, radius_m: None },
+            MarkArea { center: None, radius_m: None },
+        ));
     }
+
+    let earth_radius: f64 = 6371000.0;
 
     let df_idx = result_df.clone().lazy().with_row_index("row_idx", None).collect()?;
 
@@ -354,25 +387,89 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
             col("maneuver_segment_type").first().alias("maneuver_type"),
             col("row_idx").first().alias("maneuver_start"),
             col("row_idx").last().alias("maneuver_end"),
+            col("latitude").get(col("curvetive").abs().arg_max()).alias("lat_max_curvetive"),
+            col("longitude").get(col("curvetive").abs().arg_max()).alias("lon_max_curvetive"),
+            (lit(1) / col("velocity").min()).alias("radius"),
             ((col("timestamps_millis").last() - col("timestamps_millis").first()) / lit(1000.0))
                 .alias("maneuver_duration"),
             col("velocity").first().alias("entry_speed"),
             col("velocity").last().alias("exit_speed"),
             col("velocity").min().alias("min_speed"),
-            col("twa").first().alias("entry_twa"),
-            col("twa").last().alias("exit_twa"),
-            col("twa").first().alias("twa_at_start"),
+            col("twa").filter(col("twa").is_not_null()).first().alias("entry_twa"),
+            col("twa").filter(col("twa").is_not_null()).last().alias("exit_twa"),
+            col("theta").filter(col("theta").is_not_null()).first().alias("entry_theta"),
             col("wind_speed").first().alias("wind_speed_at_start"),
-            col("vmg").first().alias("vmg_start"),
+            col("vmg").first().alias("entry_vmg"),
+            col("vmg").last().alias("exit_vmg"),
             col("vmg").min().alias("vmg_min"),
-            col("azimuth").first().alias("azimuth_start"),
-            col("azimuth").last().alias("azimuth_end"),
+            col("azimuth").filter(col("azimuth").is_not_null()).first().alias("azimuth_start"),
+            col("azimuth").filter(col("azimuth").is_not_null()).last().alias("azimuth_end"),
             col("yaw_rate").mean().alias("yaw_rate_avg"),
+            col("velocity").mean().alias("speed_avg"),
+            col("direction").filter(col("direction").is_not_null()).first().alias("direction"),
         ])
         .sort_by_exprs(
             [col("maneuver_id")],
             SortMultipleOptions::default().with_order_descending(false),
         )
+        .with_column(
+            when((col("azimuth_end") - col("azimuth_start")).gt(lit(180)))
+            .then(
+               col("azimuth_end") - col("azimuth_start") - lit(360.0)
+            )
+            .otherwise(
+                when((col("azimuth_end") - col("azimuth_start")).lt(lit(-180)))
+                .then(
+                   col("azimuth_end") - col("azimuth_start") + lit(360.0)
+                )
+                .otherwise(
+                    col("azimuth_end") - col("azimuth_start")
+                )
+            ).alias("azimuth_delta")
+        )
+        .with_column(
+            (col("entry_speed") - col("exit_speed")).alias("speed_loss")
+        )
+        .with_column(
+            (col("entry_vmg") - col("exit_vmg")).alias("vmg_loss")
+        )
+        .with_column(
+            when(col("direction").eq(lit("right")))
+            .then(lit("starboard"))
+            .otherwise(lit("port")).alias("side")
+        )
+        .with_column(
+            when(col("entry_speed").gt(lit(0.1)))
+            .then(col("maneuver_duration") * (lit(1.0) - col("speed_avg") / col("entry_speed")))
+            .otherwise(lit(0.0)).alias("time_loss")
+        )
+        .with_column(
+            col("azimuth_delta").abs().gt(lit(100.0)).and(col("side").eq(lit("port"))).alias("is_mark_rounding")
+        )
+        .with_column(
+            when(col("is_mark_rounding"))
+            .then(
+                when(col("entry_theta").lt_eq(90.0))
+                .then(lit("windward"))
+                .otherwise(lit("leeward"))
+            )
+            .otherwise(
+                lit(NULL)
+            ).alias("mark_type")
+        )
+        .with_column(
+            when((col("speed_loss") * lit(2.5)).gt(lit(20.0)))
+            .then(lit(20.0))
+            .otherwise(col("speed_loss") * lit(2.5)).alias("speed_loss_fine")
+        )
+        .with_column(
+            when((col("vmg_loss") * lit(3.0)).gt(lit(18.0)))
+            .then(lit(18.0))
+            .otherwise(col("vmg_loss") * lit(3.0)).alias("vmg_loss_fine")
+        )
+        .with_column(col("min_speed").lt(lit(1.5)).alias("is_stalled_tack"))
+        .with_column(col("azimuth_delta").abs().gt(col("entry_twa") * lit(1.5) + lit(15.0)).alias("is_overshoot"))
+        .with_column(col("yaw_rate_avg").abs().gt(2.0).alias("is_sail_tangle"))
         .collect()?;
 
     let n_maneuvers = summary.height();
@@ -383,47 +480,109 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
 
     let ts_orig = result_df.column("timestamps_millis")?.i64()?;
     let vel_orig = result_df.column("velocity")?.f64()?;
-    let _yaw_orig = result_df.column("yaw_rate")?.f64()?; // пока не используется, но оставляем
-    let has_heel = result_df.get_column_index("heel").is_some();
-    let heel_orig = if has_heel { 
-        Some(result_df.column("heel")?.f64()?) 
-    } else { None };
 
     let mut recovery_times = Vec::with_capacity(n_maneuvers);
-    let mut azimuth_deltas = Vec::with_capacity(n_maneuvers);
-    let mut vmg_losses = Vec::with_capacity(n_maneuvers);
-    let mut speed_losses = Vec::with_capacity(n_maneuvers);
-    let mut time_losses = Vec::with_capacity(n_maneuvers);
     let mut error_codes_list = Vec::with_capacity(n_maneuvers);
     let mut success_flags = Vec::with_capacity(n_maneuvers);
     let mut scores = Vec::with_capacity(n_maneuvers);
-    let mut max_heels = Vec::with_capacity(n_maneuvers);
+
+    let mark_candidates = summary
+        .clone()
+        .lazy()
+        .filter(col("is_mark_rounding"))
+        .filter(col("mark_type").is_not_null())
+        .select([
+            col("maneuver_id"),
+            col("mark_type"),
+            col("lat_max_curvetive"),
+            col("lon_max_curvetive"),
+        ])
+        .collect()?;
+
+    let mut windward = mark_candidates
+        .clone()
+        .lazy()
+        .filter(col("mark_type").eq(lit("windward")))
+        .collect()?;
+
+    let mut leeward = mark_candidates
+        .clone()
+        .lazy()
+        .filter(col("mark_type").eq(lit("leeward")))
+        .collect()?;
+
+    let windward_center = mark_center(&windward);
+    let leeward_center  = mark_center(&leeward);
+
+    let (windward_valid, windward_radius_m) =
+        compute_mark_validity(&windward, windward_center, earth_radius)?;
+
+    let (leeward_valid, leeward_radius_m) =
+        compute_mark_validity(&leeward, leeward_center, earth_radius)?;
+
+    let mark_validity = concat(
+        &[windward_valid.lazy(), leeward_valid.lazy()],
+        UnionArgs::default(),
+    )?;
+
+    let windward_area = MarkArea {
+        center: windward_center,
+        radius_m: windward_radius_m,
+    };
+
+    let leeward_area = MarkArea {
+        center: leeward_center,
+        radius_m: leeward_radius_m,
+    };
+    
+    summary = summary
+    .lazy()
+    .left_join(
+        mark_validity.lazy(),
+        col("maneuver_id"),
+        col("maneuver_id"),
+    )
+    .with_columns([
+        when(col("valid_mark").eq(lit(false)))
+            .then(lit(false))
+            .otherwise(col("is_mark_rounding"))
+            .alias("is_mark_rounding"),
+
+        when(col("valid_mark").eq(lit(false)))
+            .then(lit(NULL))
+            .otherwise(col("mark_type"))
+            .alias("mark_type"),
+
+        when(col("valid_mark").eq(lit(false)))
+            .then(lit(NULL))
+            .otherwise(col("lat_max_curvetive"))
+            .alias("lat_max_curvetive"),
+
+        when(col("valid_mark").eq(lit(false)))
+            .then(lit(NULL))
+            .otherwise(col("lon_max_curvetive"))
+            .alias("lon_max_curvetive"),
+    ])
+    .collect()?;
+
+    summary.drop_in_place("valid_mark")?;
 
     let starts = summary.column("maneuver_start")?.u32()?;
     let ends = summary.column("maneuver_end")?.u32()?;
     let durations = summary.column("maneuver_duration")?.f64()?;
     let entry_spd = summary.column("entry_speed")?.f64()?;
-    let min_spd = summary.column("min_speed")?.f64()?;
-    let entry_twa = summary.column("entry_twa")?.f64()?;
-    let vmg_start = summary.column("vmg_start")?.f64()?;
-    let vmg_min = summary.column("vmg_min")?.f64()?;
-    let az_start = summary.column("azimuth_start")?.f64()?;
-    let az_end = summary.column("azimuth_end")?.f64()?;
-    let yaw_avg = summary.column("yaw_rate_avg")?.f64()?;
+    let speed_loss_fines = summary.column("speed_loss_fine")?.f64()?;
+    let vmg_loss_fines = summary.column("vmg_loss_fine")?.f64()?;
+    let is_stalled_tacks = summary.column("is_stalled_tack")?.bool()?;
+    let is_overshoots = summary.column("is_overshoot")?.bool()?;
+    let is_sail_tangles = summary.column("is_sail_tangle")?.bool()?;
+    let is_mark_roundings = summary.column("is_mark_rounding")?.bool()?;
+    let radiuses = summary.column("radius")?.f64()?;
 
     for i in 0..n_maneuvers {
-        let s_idx = starts.get(i).unwrap_or(0) as usize;
         let e_idx = ends.get(i).unwrap_or(0) as usize;
-        let dur = durations.get(i).unwrap_or(0.0);
         let e_spd = entry_spd.get(i).unwrap_or(0.0);
-        let m_spd = min_spd.get(i).unwrap_or(0.0);
-        let e_twa = entry_twa.get(i).unwrap_or(0.0);
-        let v_start = vmg_start.get(i).unwrap_or(0.0);
-        let v_min = vmg_min.get(i).unwrap_or(0.0);
-        let a_start = az_start.get(i).unwrap_or(0.0);
-        let a_end = az_end.get(i).unwrap_or(0.0);
-        let y_avg = yaw_avg.get(i).unwrap_or(0.0);
-
+        
         let target_vel = e_spd * 0.95;
         let mut rec_time = 0.0;
         let end_ts = ts_orig.get(e_idx).unwrap_or(0);
@@ -436,66 +595,116 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
             }
         }
         recovery_times.push(rec_time);
+    }
 
-        let mut delta = a_end - a_start;
-        while delta > 180.0 { delta -= 360.0; }
-        while delta < -180.0 { delta += 360.0; }
-        azimuth_deltas.push(delta);
+    // анализ ошибок и скорринг (согласовано с recommendation_for_error)
+    for i in 0..n_maneuvers {
+        let dur = durations.get(i).unwrap_or(0.0);
+        let speed_loss_fine = speed_loss_fines.get(i).unwrap_or(0.0);
+        let vmg_loss_fine = vmg_loss_fines.get(i).unwrap_or(0.0);
+        let recovery_time = recovery_times[i];
 
-        vmg_losses.push((v_start - v_min).max(0.0));
-        speed_losses.push((e_spd - m_spd).max(0.0));
-
-        let avg_spd_slice = vel_orig.slice(s_idx as i64, e_idx - s_idx + 1).mean().unwrap_or(0.0);
-        let t_loss = if e_spd > 0.1 { dur * (1.0 - avg_spd_slice / e_spd) } else { 0.0 };
-        time_losses.push(t_loss.max(0.0));
+        let is_overshoot = is_overshoots.get(i).unwrap_or(false);
+        let is_stalled_tack = is_stalled_tacks.get(i).unwrap_or(false);
+        let is_sail_tangle = is_sail_tangles.get(i).unwrap_or(false);
+        let is_mark_rounding = is_mark_roundings.get(i).unwrap_or(false);
+        let radius = radiuses.get(i).unwrap_or(0.0);
 
         let mut errors = Vec::new();
-        if m_spd < 1.5 { errors.push("stalled_tack"); }
-        if delta.abs() > (e_twa.abs() * 1.5 + 15.0) { errors.push("overshoot"); }
-        if rec_time > dur * 1.5 { errors.push("late_trim"); }
-        if y_avg.abs() > 2.0 { errors.push("sail_tangle"); }
+
+
+        if speed_loss_fine > 12.0 {
+            errors.push("excessive_speed_loss");
+        }
+
+        // if vmg_loss_fine > 10.0 {
+        //     errors.push("vmg_degradation");
+        // }
+
+        if recovery_time > dur * 1.3 {
+            errors.push("late_recovery");
+        }
+
+        if is_sail_tangle {
+            errors.push("jerky_execution");
+        }
+
+        // ===== ОГИБАНИЯ ЗНАКОВ =====
+        if is_mark_rounding {
+            if speed_loss_fine > 14.0 {
+                errors.push("excessive_slowdown_rounding");
+            }
+
+            if radius < 6.0 {
+                errors.push("tight_rounding");
+            }
+
+            if recovery_time > dur {
+                errors.push("late_acceleration");
+            }
+
+            if recovery_time > dur * 1.5 {
+                errors.push("poor_exit_acceleration");
+            }
+        }
+        // ===== ОБЫЧНЫЕ МАНЁВРЫ =====
+        else {
+            if is_stalled_tack {
+                errors.push("stalled_tack");
+            }
+
+            if is_overshoot {
+                errors.push("overshoot");
+            }
+
+            if recovery_time > dur * 1.5 {
+                errors.push("late_trim");
+            }
+
+            if is_sail_tangle {
+                errors.push("sail_tangle");
+            }
+        }
+
         error_codes_list.push(errors.join(";"));
         success_flags.push(errors.is_empty());
 
+        // ===== СКОРИНГ =====
         let mut score = 100.0;
-        score -= speed_losses[i].min(8.0) * 2.5;
-        score -= recovery_times[i].min(25.0) * 1.2;
-        score -= vmg_losses[i].min(6.0) * 3.0;
-        score -= errors.len() as f64 * 10.0;
-        score = score.max(0.0).min(100.0);
-        scores.push(score);
 
-        let mx_heel = if let Some(heel) = heel_orig {
-            heel.slice(s_idx as i64, e_idx - s_idx + 1).max().unwrap_or(0.0)
-        } else { 0.0 };
-        max_heels.push(mx_heel);
+        score -= speed_loss_fine;
+        score -= vmg_loss_fine;
+        score -= recovery_time.min(20.0) * 1.5;
+        score -= errors.len() as f64 * 8.0;
+
+        score = score.clamp(0.0, 100.0);
+        scores.push(score);
     }
 
     summary.with_column(Series::new(PlSmallStr::from_static("recovery_time_sec"), recovery_times))?;
-    summary.with_column(Series::new(PlSmallStr::from_static("vmg_loss"), vmg_losses))?;
-    summary.with_column(Series::new(PlSmallStr::from_static("speed_loss"), speed_losses))?;
-    summary.with_column(Series::new(PlSmallStr::from_static("azimuth_delta"), azimuth_deltas))?;
     summary.with_column(Series::new(PlSmallStr::from_static("error_codes"), error_codes_list))?;
     summary.with_column(Series::new(PlSmallStr::from_static("success_flag"), success_flags))?;
     summary.with_column(Series::new(PlSmallStr::from_static("score"), scores))?;
-    summary.with_column(Series::new(PlSmallStr::from_static("time_loss"), time_losses))?;
-
     
-    summary.lazy()
+    summary = summary.clone().lazy()
     .select([
         col("maneuver_id"),
         col("maneuver_duration"),
         col("maneuver_type"),
+        col("side"),
+        col("mark_type"),
+        col("entry_theta"),
         col("maneuver_start"),
         col("maneuver_end"),
         col("entry_speed"),
         col("exit_speed"),
         col("min_speed"),
+        col("azimuth_start"),
+        col("azimuth_end"),
         col("entry_twa"),
         col("exit_twa"),
         col("recovery_time_sec"),
         col("wind_speed_at_start"),
-        col("twa_at_start"),
         col("success_flag"),
         col("error_codes"),
         col("vmg_loss"),
@@ -504,7 +713,9 @@ pub fn analyze_maneuvers(result_df: &DataFrame) -> PolarsResult<DataFrame> {
         col("yaw_rate_avg"),
         col("score"),
         col("time_loss"),
-    ]).collect()
+    ]).collect()?;
+
+    Ok((summary, windward_area, leeward_area))
 }
 
 pub fn add_tacking_id_column(
@@ -577,7 +788,6 @@ fn add_null_tacking_column(df: &DataFrame) -> PolarsResult<DataFrame> {
     ))?;
     Ok(result)
 }
-
 
 pub fn analyze_tacking_periods(
     df: &DataFrame,
@@ -890,6 +1100,19 @@ pub async fn process_gpx_data(
         .clone()
         .lazy()
         .drop_nulls(None)
+        .sort_by_exprs(
+            [col("timestamps_millis")],
+            SortMultipleOptions::default().with_order_descending(false),
+        )
+        .with_column(
+            when(col("wind_azimuth").gt_eq(lit(180.0)))
+            .then(
+                col("wind_azimuth") - lit(180.0)
+            )
+            .otherwise(
+                col("wind_azimuth") + lit(180.0)
+            ).alias("wind_azimuth")
+        )
         .with_columns([
             (col("latitude") * lit(PI / 180.0)).alias("latitude_rad"),
             (col("longitude") * lit(PI / 180.0)).alias("longitude_rad"),
@@ -897,7 +1120,7 @@ pub async fn process_gpx_data(
         .with_columns([
             (col("latitude_rad") - col("latitude_rad").shift(lit(1))).alias("delta_latitude"),
             (col("longitude_rad") - col("longitude_rad").shift(lit(1))).alias("delta_longitude"),
-            ((col("timestamps_millis") - col("timestamps_millis").shift(lit(1))) / lit(1000.0)).alias("delta_time_sec"),
+            ((col("timestamps_millis") - col("timestamps_millis").shift(lit(1))) / lit(1000.0)).alias("dt"),
         ])
         .with_columns([
             (
@@ -907,9 +1130,6 @@ pub async fn process_gpx_data(
                 (col("delta_longitude") / lit(2.0)).sin().pow(lit(2.0))
             ).alias("haversine_a")
         ])
-        .with_column(
-            ((col("timestamps_millis") - col("timestamps_millis").shift(lit(1))) / lit(1000.0)).alias("timestamps_seconds_delta"),
-        )
         .with_columns([
             (lit(2.0) * lit(earth_radius) * col("haversine_a").sqrt().arcsin()).alias("distance")
         ])
@@ -918,19 +1138,20 @@ pub async fn process_gpx_data(
                 col("latitude_rad").shift(lit(1)).cos() * col("latitude_rad").tan() -
                 col("latitude_rad").sin() * col("delta_longitude").cos()
             )).alias("azimuth_rad"),
-            (col("distance") / col("delta_time_sec") * lit(3.6)).alias("velocity"),
+            (col("distance") / col("dt") * lit(3.6)).alias("velocity"),
         ])
         .with_columns([
             ((col("azimuth_rad") * lit(180.0 / PI) + lit(360.0)) % lit(360.0)).alias("azimuth"),
-        ]).collect()?;
-        df = smooth_azimuth_with_kalman_eager(&result_df, 0.5, 0.8)?;
-
-        result_df = df
-        .clone()
-        .lazy()
-        .drop_nulls(None)
+        ])
+        // .collect()?;
+        // df = smooth_azimuth_with_kalman_eager(&result_df, 0.5, 0.8)?;
+        //
+        // result_df = df
+        // .clone()
+        // .lazy()
+        // .drop_nulls(None)
         .with_columns([
-            (col("azimuth") - col("wind_azimuth")).alias("twa_raw"),
+            (col("wind_azimuth") - col("azimuth")).alias("twa_raw"),
         ])
         .with_columns([
             when(col("twa_raw").gt(lit(180.0))).then(col("twa_raw") - lit(360.0))
@@ -955,19 +1176,30 @@ pub async fn process_gpx_data(
                 .alias("heading_diff_normalized")
         )
         .with_column(
-            (col("heading_diff_normalized") / col("timestamps_seconds_delta")).alias("yaw_rate")
+            (col("heading_diff_normalized") / col("dt")).alias("yaw_rate")
+        )
+        .collect()?
+        .lazy()
+        .with_column(
+            (col("yaw_rate") / col("velocity")).alias("curvetive")
         )
         .with_column(
-            col("yaw_rate")
-                .rolling_mean(RollingOptionsFixedWindow {
-                    window_size: 5,
-                    min_periods: 3,
-                    ..Default::default()
-                })
-                .alias("yaw_rate_det")
+            when(col("curvetive").shift(lit(1)).is_null())
+            .then(lit(NULL))
+            .otherwise(
+                when((col("curvetive") - col("curvetive").shift(lit(1))).gt_eq(lit(0.0)))
+                .then(lit(1))
+                .otherwise(lit(-1))
+            ).alias("curvetive_delta_sign")
         )
         .with_column(
-            col("yaw_rate") - col("yaw_rate").shift(lit(1)).alias("yaw_acceleration")
+            when(col("curvetive_delta_sign").shift(lit(1)).is_null())
+            .then(lit(NULL))
+            .otherwise(
+                when(col("curvetive_delta_sign").neq(col("curvetive_delta_sign").shift(lit(1))))
+                .then(lit(1))
+                .otherwise(lit(NULL))
+            ).alias("turn")
         )
         .with_column(
             when(col("theta").lt_eq(lit(40))).then(lit("head_to_wind"))
@@ -984,7 +1216,7 @@ pub async fn process_gpx_data(
             ).alias("point_of_sail")
         )
         .with_column(
-            when(col("twa").lt_eq(lit(0))).then(lit("starboard")).otherwise(when(col("twa").gt(0)).then(lit("port")).otherwise(lit(NULL))).alias("tack")
+            when(col("twa").gt(lit(0))).then(lit("starboard")).otherwise(when(col("twa").lt(0)).then(lit("port")).otherwise(lit(NULL))).alias("tack")
         )
         .with_column(
             when(col("tack").eq(lit("port")).and(col("tack").shift(lit(1)).eq(lit("starboard"))))
@@ -996,12 +1228,12 @@ pub async fn process_gpx_data(
             ).alias("tack_change")
         )
         .with_column(
-            when(col("yaw_rate_det").abs().gt_eq(lit(0.3)))
+            when(col("yaw_rate").abs().gt_eq(lit(0.05)))
                 .then(
-                    when((col("yaw_rate_det") * col("tack_change")).lt(lit(0)))
+                    when((col("yaw_rate") * col("tack_change")).lt(lit(0)))
                         .then(lit("gybe"))
                         .otherwise(
-                            when((col("yaw_rate_det") * col("tack_change")).gt(lit(0)))
+                            when((col("yaw_rate") * col("tack_change")).gt(lit(0)))
                                 .then(lit("tack"))
                                 .otherwise(lit(NULL))
                         )
@@ -1012,7 +1244,7 @@ pub async fn process_gpx_data(
         .with_column(
             when(col("maneuver_center").is_not_null())
             .then(
-                when(col("yaw_rate_det").lt_eq(lit(0)))
+                when(col("yaw_rate").gt_eq(lit(0)))
                 .then(
                     lit("right")
                 )
@@ -1024,69 +1256,32 @@ pub async fn process_gpx_data(
             .alias("direction")
         )
         .with_column(
-            when(col("maneuver_center").is_not_null())
-                .then(col("timestamps_millis"))
-                .otherwise(lit(NULL))
-                .alias("center_ts")
+            (col("velocity") * lit(1.943844)).alias("velocity")
         )
         .with_column(
-            col("center_ts")
-                .fill_null(col("center_ts").shift(lit(1)))
-                .alias("prev_c")
-        )
-        .reverse()
-        .with_column(
-            col("center_ts")
-                .fill_null(col("center_ts").shift(lit(1)))
-                .alias("next_c")
-        )
-        .reverse()
-        .with_column(
-            when(col("prev_c").is_null()).then(col("next_c"))
-            .when(col("next_c").is_null()).then(col("prev_c"))
-            .when(
-                (col("timestamps_millis") - col("prev_c")).abs()
-                .lt_eq((col("next_c") - col("timestamps_millis")).abs())
-            )
-            .then(col("prev_c"))
-            .otherwise(col("next_c"))
-            .alias("assigned_center")
-        )
-        .with_column(
-            when(
-                col("assigned_center").is_null()
-                .or((col("timestamps_millis") - col("assigned_center")).abs().gt(lit(200_000)))
-                .or(col("yaw_rate_det").is_null())
-                .or(col("yaw_rate_det").abs().lt(lit(0.3)))
-            )
-            .then(lit(NULL))
-            .otherwise(col("assigned_center"))
-            .alias("maneuver_id")
+            (col("vmg") * lit(1.943844)).alias("vmg")
         )
         .select([
-            col("latitude"), col("longitude"), col("timestamps_millis"),
+            col("latitude"), col("longitude"), col("timestamps_millis"), col("dt"),
             col("velocity"), col("azimuth"), col("wind_azimuth"), col("wind_speed"),
-            col("twa"), col("theta"), col("vmg"), col("yaw_rate"),
+            col("twa"), col("theta"), col("vmg"), col("heading_diff_normalized"), col("yaw_rate"), col("curvetive"), col("turn"),
             col("point_of_sail"), col("tack"), col("maneuver_center"),
-            col("direction"), col("maneuver_id")
+            col("direction")
         ])
         .collect()?;
 
     println!("Calculated\n");
 
     let seg_params = ManeuverSegmentParams {
-        yaw_rate_threshold: 0.15,
-        vmg_drop_threshold: 0.6,
-        vmg_base_lookback: 25,
-        max_consecutive_gaps: 2,
-        max_expansion: 60,
-        min_segment_length: 3,
-        min_center_gap: 3,
+        half_window: 5,
+        min_apex_gap: 12,
+        turn_snap_tolerance: 1,
+        allow_fallback: true,
     };
 
     result_df = segment_maneuvers_adaptive(&result_df, seg_params)?;
     result_df = add_tacking_id_column(&result_df, 60)?;
-    let maneuvers_df = analyze_maneuvers(&result_df)?;
+    let (maneuvers_df, windward, leeward) = analyze_maneuvers(&result_df)?;
     let tacking_periods_df = analyze_tacking_periods(&result_df)?;
     let track_summary_df = analyze_track_summary(&result_df, &maneuvers_df)?;
     let mut track_buf = Vec::new();
@@ -1141,6 +1336,7 @@ pub async fn process_gpx_data(
     graph_plotter::generate_all_plots(
         &result_df.clone(),
         &maneuvers_df.clone(),
+        (windward.center, windward.radius_m), (leeward.center, leeward.radius_m),
         Path::new("output/plots"),
     )?;
 

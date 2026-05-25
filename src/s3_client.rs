@@ -42,8 +42,8 @@ impl S3Service {
         .key(key)
         .body(ByteStream::from(Bytes::copy_from_slice(data)))
         .content_type(content_type)
-        .content_length(data.len() as i64)
-        .content_disposition(content_disposition)
+        // .content_length(data.len() as i64)
+        // .content_disposition(content_disposition)
         .send()
         .await?;
         

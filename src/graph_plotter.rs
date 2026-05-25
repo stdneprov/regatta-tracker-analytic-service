@@ -1,3 +1,4 @@
+use imageproc::rect;
 use plotters::prelude::*;
 use polars::prelude::*;
 use std::fs;
@@ -5,6 +6,10 @@ use std::path::Path;
 use anyhow::Result;
 use std::ops::Range;
 use plotters::style::{TextStyle, FontDesc, FontStyle};
+use std::fs::File;
+use std::io::{Write, BufWriter};
+use image::{RgbImage, ImageFormat};
+use plotters::coord::types::RangedCoordf64;
 
 enum GraphElement {
     TriangleUp,
@@ -218,6 +223,217 @@ fn draw_legend<DB: DrawingBackend>(
     }
 }
 
+pub fn render_base_route(
+    df: &DataFrame,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+) -> anyhow::Result<Vec<u8>> {
+    let lats = df.column("latitude")?.f64()?;
+    let lons = df.column("longitude")?.f64()?;
+
+    let (w, h, margin) = (2000u32, 2000u32, 20);
+
+    let (x_range, y_range, _) = equal_scale_ranges(
+        min_lon, max_lon,
+        min_lat, max_lat,
+        (w - 2 * margin) as f64,
+        (h - 2 * margin) as f64,
+        1.1,
+    );
+
+    let coords: Vec<(f64, f64)> = lats
+        .iter()
+        .zip(lons.iter())
+        .filter_map(|(a, b)| Some((b?, a?)))
+        .collect();
+
+    let mut buffer = vec![0u8; (w * h * 3) as usize];
+
+    {
+        let root = BitMapBackend::with_buffer(&mut buffer, (w, h))
+            .into_drawing_area();
+
+        root.fill(&WHITE)?;
+
+        let mut chart = ChartBuilder::on(&root)
+            .margin(20)
+            .build_cartesian_2d(x_range, y_range)?;
+
+        chart.draw_series(LineSeries::new(
+            coords.to_vec(),
+            BLACK.stroke_width(3),
+        ))?;
+
+        root.present()?;
+    }
+
+    Ok(buffer)
+}
+
+pub fn render_segment_layer(
+    df: &DataFrame,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    w: u32,
+    h: u32,
+) -> anyhow::Result<Vec<u8>> {
+    let lats = df.column("latitude")?.f64()?;
+    let lons = df.column("longitude")?.f64()?;
+
+    let coords: Vec<(f64, f64)> = lats
+        .iter()
+        .zip(lons.iter())
+        .filter_map(|(a, b)| Some((b?, a?)))
+        .collect();
+
+    let (x_range, y_range, _) = equal_scale_ranges(
+        min_lon, max_lon,
+        min_lat, max_lat,
+        (w - 2 * 20) as f64,
+        (h - 2 * 20) as f64,
+        1.1,
+    );
+
+
+    let mut buffer = vec![0u8; (w * h * 3) as usize];
+
+    {
+        let root = BitMapBackend::with_buffer(&mut buffer, (w, h))
+            .into_drawing_area();
+
+        root.fill(&RGBColor(0, 0, 0))?;
+
+        let mut chart = ChartBuilder::on(&root)
+            .margin(20)
+            .build_cartesian_2d(x_range, y_range)?;
+
+        chart.draw_series(LineSeries::new(
+            coords.to_vec(),
+            WHITE.stroke_width(8),
+        ))?;
+
+        root.present()?;
+    }
+
+    Ok(buffer)
+}
+
+pub fn render_rect_layer(
+    rect_min_y: f64,
+    rect_max_y: f64,
+    rect_min_x: f64,
+    rect_max_x: f64,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    w: u32,
+    h: u32,
+) -> anyhow::Result<Vec<u8>> {
+    let margin = 20;
+
+    let (x_range, y_range, upx) = equal_scale_ranges(
+        min_lon, max_lon,
+        min_lat, max_lat,
+        (w - 2 * margin) as f64,
+        (h - 2 * margin) as f64,
+        1.1,
+    );
+
+    let mut buffer = vec![0u8; (w * h * 3) as usize];
+
+    {
+        let root = BitMapBackend::with_buffer(&mut buffer, (w, h))
+            .into_drawing_area();
+
+        root.fill(&RGBColor(0, 0, 0))?;
+
+        let mut chart = ChartBuilder::on(&root)
+            .margin(margin)
+            .build_cartesian_2d(x_range, y_range)?;
+
+        chart.draw_series(std::iter::once(
+            Rectangle::new(
+                [
+                    (rect_min_x - upx * 20.0, rect_min_y - upx * 20.0),
+                    (rect_max_x + upx * 20.0, rect_max_y + upx * 20.0),
+                ],
+                WHITE.stroke_width(8),
+            ),
+        ))?;
+
+        root.present()?;
+    }
+
+    Ok(buffer)
+}
+
+pub fn compose_with_mask(
+    base: &[u8],
+    mask: &[u8],
+    w: u32,
+    h: u32,
+    mask_color: [u8; 3],
+) -> anyhow::Result<Vec<u8>> {
+    assert_eq!(base.len(), mask.len());
+    assert_eq!(base.len(), (w * h * 3) as usize);
+
+    let mut out = Vec::with_capacity(base.len());
+
+    for i in (0..base.len()).step_by(3) {
+        let mr = mask[i];
+        let intensity = mr as f32 / 255.0;
+
+        if intensity > 0.0 {
+            for c in 0..3 {
+                let bg = base[i + c] as f32;
+                let fg = mask_color[c] as f32;
+
+                let blended =
+                    bg * (1.0 - intensity) +
+                    fg * intensity;
+
+                out.push(blended.round().clamp(0.0, 255.0) as u8);
+            }
+        } else {
+            out.extend_from_slice(&base[i..i + 3]);
+        }
+    }
+
+    Ok(out)
+}
+
+fn save_png_rgb(
+    path: &str,
+    w: u32,
+    h: u32,
+    rgb: &[u8],
+) -> anyhow::Result<()> {
+    if rgb.len() != (w * h * 3) as usize {
+        anyhow::bail!("RGB buffer size mismatch");
+    }
+
+    let img = RgbImage::from_raw(w, h, rgb.to_vec())
+        .ok_or_else(|| anyhow::anyhow!("Failed to create image buffer"))?;
+
+    img.save_with_format(path, ImageFormat::Png)?;
+
+    Ok(())
+}
+
+pub fn get_ranges(df: &DataFrame) -> anyhow::Result<(f64, f64, f64, f64)> {
+    let lats = df.column("latitude")?.f64()?;
+    let lons = df.column("longitude")?.f64()?;
+
+    let min_lat = lats.min().unwrap(); let max_lat = lats.max().unwrap();
+    let min_lon = lons.min().unwrap(); let max_lon = lons.max().unwrap();
+    Ok((min_lat, max_lat, min_lon, max_lon))
+}
+
 pub fn draw_full_track(df: &DataFrame, output: &str) -> anyhow::Result<()> {
     let lats = df.column("latitude")?.f64()?;
     let lons = df.column("longitude")?.f64()?;
@@ -286,17 +502,139 @@ pub fn draw_full_track(df: &DataFrame, output: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn draw_mark_circle<DB>(
+    chart: &mut ChartContext<DB, Cartesian2d<RangedCoordf64, RangedCoordf64>>,
+    center: (f64, f64),
+    radius_m: f64,
+    meters_per_pixel: f64,
+    color: RGBColor,
+) -> anyhow::Result<()>
+where
+    DB: DrawingBackend,
+    DB::ErrorType: 'static,
+{
+    println!("({}, {})", center.0, center.1);
+    let r_units = radius_m / meters_per_pixel;
+    if radius_m > 0.0f64 {
+        chart.draw_series(std::iter::once(
+            Circle::new(
+                center,
+                r_units as i32,
+                ShapeStyle {
+                    color: color.to_rgba(),
+                    filled: false,
+                    stroke_width: 2,
+                },
+            ),
+        ))?;
+    }
+
+    
+    chart.draw_series(std::iter::once(
+        Circle::new(
+            center,
+            5,
+            ShapeStyle {
+                color: color.to_rgba(),
+                filled: true,
+                stroke_width: 1,
+            },
+        ),
+    ))?;
+
+    Ok(())
+}
+
+pub fn draw_full_track_with_marks(
+    df: &DataFrame,
+    windward: (Option<(f64, f64)>, Option<f64>),
+    leeward: (Option<(f64, f64)>, Option<f64>),
+    output: &str,
+) -> anyhow::Result<()> {
+    let lats = df.column("latitude")?.f64()?;
+    let lons = df.column("longitude")?.f64()?;
+
+    let min_lat = lats.min().unwrap();
+    let max_lat = lats.max().unwrap();
+    let min_lon = lons.min().unwrap();
+    let max_lon = lons.max().unwrap();
+
+    let (canvas_w, canvas_h, margin) = (2000, 2000, 20);
+    let plot_w = (canvas_w - 2 * margin) as f64;
+    let plot_h = (canvas_h - 2 * margin) as f64;
+
+    let (x_range, y_range, upx) = equal_scale_ranges(
+        min_lon,
+        max_lon,
+        min_lat,
+        max_lat,
+        plot_w,
+        plot_h,
+        1.1,
+    );
+
+    let root = BitMapBackend::new(output, (canvas_w, canvas_h)).into_drawing_area();
+    root.fill(&WHITE)?;
+
+    let mut chart = ChartBuilder::on(&root)
+        .margin(margin)
+        .build_cartesian_2d(x_range.clone(), y_range.clone())?;
+
+    chart.configure_mesh();
+
+    let coords: Vec<(f64, f64)> = lats
+        .iter()
+        .zip(lons.iter())
+        .filter_map(|(a, b)| Some((b?, a?)))
+        .collect();
+
+    chart.draw_series(LineSeries::new(coords, BLUE.stroke_width(3)))?;
+
+
+    if let (Some(center), Some(radius)) = windward {
+        draw_mark_circle(
+            &mut chart,
+            (center.1, center.0),
+            radius,
+            upx,
+            RED,
+        )?;
+    }
+
+    if let (Some(center), Some(radius)) = leeward {
+        draw_mark_circle(
+            &mut chart,
+            (center.1, center.0),
+            radius,
+            upx,
+            GREEN,
+        )?;
+    }
+
+    draw_legend(
+        &root,
+        canvas_w,
+        vec![
+            ("Путь", BLUE.stroke_width(3), GraphElement::Line),
+            ("Верхний зна", RED.stroke_width(2), GraphElement::Line),
+            ("Нижний знак", GREEN.stroke_width(2), GraphElement::Line),
+        ],
+    );
+
+    root.present()?;
+    Ok(())
+}
+
 pub fn draw_maneuver(track: &DataFrame, output: &str) -> anyhow::Result<()> {
     let lats = track.column("latitude")?.f64()?;
     let lons = track.column("longitude")?.f64()?;
-    let wind = track.column("wind_azimuth")?.f64()?;
     let centers = track.column("maneuver_center")?.str()?;
     let azimuths = track.column("azimuth")?.f64()?;
 
     let min_lat = lats.min().unwrap(); let max_lat = lats.max().unwrap();
     let min_lon = lons.min().unwrap(); let max_lon = lons.max().unwrap();
 
-    let (canvas_w, canvas_h, margin) = (2000, 2000, 20);
+    let (canvas_w, canvas_h, margin) = (2000, 2000, 200);
     let plot_w = (canvas_w - 2*margin) as f64;
     let plot_h = (canvas_h - 2*margin) as f64;
 
@@ -339,16 +677,6 @@ pub fn draw_maneuver(track: &DataFrame, output: &str) -> anyhow::Result<()> {
     let arrow_px = 70.0;
     let arrow_len = arrow_px * upx;
 
-    for ((lat, lon), az) in lats.iter().zip(lons.iter()).zip(wind.iter()) {
-        if let (Some(lat), Some(lon), Some(az)) = (lat, lon, az) {
-            for seg in arrow_shape(lon, lat, az + 180.0, arrow_len) {
-                chart.draw_series(std::iter::once(
-                    PathElement::new(seg, RED.stroke_width(5))
-                ))?;
-            }
-        }
-    }
-
     for ((lat, lon), az) in lats.iter().zip(lons.iter()).zip(azimuths.iter()) {
         if let (Some(lat), Some(lon), Some(az)) = (lat, lon, az) {
             for seg in arrow_shape(lon, lat, az, arrow_len) {
@@ -358,6 +686,8 @@ pub fn draw_maneuver(track: &DataFrame, output: &str) -> anyhow::Result<()> {
             }
         }
     }
+
+    draw_wind_arrow(&root, track, upx)?;
 
     draw_legend(
         &root,
@@ -375,9 +705,92 @@ pub fn draw_maneuver(track: &DataFrame, output: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn draw_wind_arrow(
+    root: &DrawingArea<BitMapBackend, plotters::coord::Shift>,
+    track: &DataFrame,
+    upx: f64,
+) -> anyhow::Result<()> {
+    let wind = track.column("wind_azimuth")?.f64()?;
+    
+    let mut sum_sin = 0.0;
+    let mut sum_cos = 0.0;
+    let mut count = 0;
+    
+    for val in wind.iter() {
+        if let Some(v) = val {
+            let rad = v.to_radians();
+            sum_sin += rad.sin();
+            sum_cos += rad.cos();
+            count += 1;
+        }
+    }
+    
+    if count == 0 {
+        return Ok(());
+    }
+    
+    let avg_azimuth = (sum_sin / count as f64).atan2(sum_cos / count as f64).to_degrees();
+    let avg_azimuth = if avg_azimuth < 0.0 { avg_azimuth + 360.0 } else { avg_azimuth };
+
+    let padding = 20u32;
+    let box_width = 300i32;
+    let box_height = 360i32;
+    
+    let x0 = padding as i32;
+    let y0 = padding as i32;
+    let x1 = x0 + box_width;
+    let y1 = y0 + box_height;
+    
+    let _ = root.draw(&Rectangle::new([(x0, y0), (x1, y1)], WHITE.filled()));
+    let _ = root.draw(&Rectangle::new([(x0, y0), (x1, y1)], BLACK.stroke_width(1)));
+    
+    let title_style = TextStyle::from(
+        FontDesc::new(plotters::style::FontFamily::Name("sans-serif"), 50.0, FontStyle::Normal)
+    ).color(&BLACK);
+    
+    let center_x = (x0 + box_width / 2) as f64;
+    let center_y = (y0 + box_height / 2) as f64;
+    let arrow_len_px = 100.0;
+
+    let _ = root.draw(&Text::new(
+        "Ветер",
+        (center_x as i32 - 50, y0 + 25),
+        title_style,
+    ));
+    
+    
+    for seg_f64 in &arrow_shape(0.0, 0.0, avg_azimuth + 180.0, arrow_len_px * upx) {
+        let start: (i32, i32) = (
+            ((seg_f64[0].0 / upx).round() + center_x) as i32,
+            ((seg_f64[0].1 / upx).round() + center_y) as i32,
+        );
+        let end: (i32, i32) = (
+            ((seg_f64[1].0 / upx).round() + center_x) as i32,
+            ((seg_f64[1].1 / upx).round() + center_y) as i32,
+        );
+        
+        let _ = root.draw(&PathElement::new(vec![start, end], RED.stroke_width(5)));
+    }
+    
+    let deg_style = TextStyle::from(
+        FontDesc::new(plotters::style::FontFamily::Name("sans-serif"), 45.0, FontStyle::Normal)
+    ).color(&BLACK);
+    
+    let deg_text = format!("{:.0}°", avg_azimuth);
+    
+    let _ = root.draw(&Text::new(
+        deg_text.as_str(),
+        (center_x as i32 - 20, y0 + box_height - 40),
+        deg_style,
+    ));
+    return Ok(())
+}
+
 pub fn generate_all_plots(
     track_df: &DataFrame,
     maneuvers_df: &DataFrame,
+    windward: (Option<(f64, f64)>, Option<f64>),
+    leeward: (Option<(f64, f64)>, Option<f64>),
     output_dir: &Path,
 ) -> Result<()> {
     fs::create_dir_all(output_dir)?;
@@ -388,22 +801,55 @@ pub fn generate_all_plots(
         full_track_path.to_str().unwrap(),
     )?;
 
+    let full_track_with_marks_path = output_dir.join("full_track_with_marks.png");
+    draw_full_track_with_marks(
+        track_df,
+        windward,
+        leeward,
+        full_track_with_marks_path.to_str().unwrap(),
+    )?;
+
     let maneuver_ids = unique_maneuver_ids(maneuvers_df)?;
 
+    let (min_lat, max_lat, min_lon, max_lon) = get_ranges(&track_df.clone())?;
+    let bg = render_base_route(&track_df.clone(), min_lat, max_lat, min_lon, max_lon)?;
+
     for maneuver_id in maneuver_ids {
-        let segment = maneuver_track_segment(track_df, maneuver_id)?;
+        let segment = maneuver_track_segment(&track_df.clone(), maneuver_id)?;
 
         if segment.height() == 0 {
             continue;
         }
 
-        let file_name = format!("maneuver_{}.png", maneuver_id);
+        let file_name = format!("maneuver_mini_map_{}.png", maneuver_id);
         let output_path = output_dir.join(file_name);
 
+        let segment_image = render_segment_layer(&segment, min_lat, max_lat, min_lon, max_lon, 2000, 2000)?;
+        const ORANGE: [u8; 3] = [255, 140, 0];
+
+        const RED: [u8; 3] = [255, 0, 0];
+
+
+        let (rect_min_lat, rect_max_lat, rect_min_lon, rect_max_lon) = get_ranges(&segment)?;
+        // println!("rect: {}, {}, {}, {}", rect_min_lat, rect_max_lat, rect_min_lon, rect_max_lon);
+        // println!("All: {}, {}, {}, {}", min_lat, max_lat, min_lon, max_lon);
+        let path_with_segment = compose_with_mask(&bg.clone(), &segment_image, 2000, 2000, ORANGE)?;
+
+        let rect_image = render_rect_layer( 
+            rect_min_lat, rect_max_lat, rect_min_lon, 
+            rect_max_lon, min_lat, max_lat, min_lon, max_lon,
+            2000, 2000)?;
+
+        let segment_minimap = compose_with_mask(&path_with_segment, &rect_image, 2000, 2000, RED)?;
+
+        save_png_rgb(output_path.to_str().unwrap(), 2000, 2000, &segment_minimap)?;
+        let file_name = format!("maneuver_{}.png", maneuver_id);
+        let output_path = output_dir.join(file_name);
         draw_maneuver(
             &segment,
             output_path.to_str().unwrap(),
         )?;
+
     }
 
     Ok(())

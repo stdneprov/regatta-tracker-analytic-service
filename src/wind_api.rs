@@ -30,6 +30,11 @@ pub struct WindSample {
     pub direction_deg: f64,
 }
 
+const DEFAULT_WIND: WindSample = WindSample {
+    speed_ms: 0.0,
+    direction_deg: 139.0,
+};
+
 #[derive(Debug, Clone)]
 pub struct WindData {
     pub speed_ms: f64,
@@ -45,19 +50,27 @@ impl WindService {
         Self {
             client: Client::builder()
                 .user_agent("gpx-processor/0.1")
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(std::time::Duration::from_secs(5))
                 .build()
                 .expect("Failed to create HTTP client"),
         }
     }
 
-    async fn fetch_wind(&self, lat: f64, lon: f64, timestamp_millis: i64) -> Result<Option<WindSample>> {
-        let dt = Utc.timestamp_millis_opt(timestamp_millis)
-            .single()
-            .expect("Invalid timestamp");
+    async fn fetch_wind(
+        &self,
+        lat: f64,
+        lon: f64,
+        timestamp_millis: i64,
+    ) -> Result<Option<WindSample>> {
+        let dt = match Utc.timestamp_millis_opt(timestamp_millis).single() {
+            Some(dt) => dt,
+            None => return Ok(Some(DEFAULT_WIND)),
+        };
+
         let date = dt.date_naive();
         let cache_key = format!("{:.2},{:.2},{}", lat, lon, date);
-        
+
         if let Some(cached) = WIND_CACHE.lock().unwrap().get(&cache_key) {
             return Ok(Some(*cached));
         }
@@ -70,22 +83,28 @@ impl WindService {
             lat, lon, date, date
         );
 
-        let response: OpenMeteoResponse = self.client
-            .get(&url)
-            .send()
-            .await
-            .context("HTTP request failed")?
-            .error_for_status()
-            .with_context(|| format!("API error: {}", url))?
-            .json()
-            .await
-            .context("Failed to parse JSON response")?;
+        let response = match self.client.get(&url).send().await {
+            Ok(r) => r,
+            Err(_) => return Ok(Some(DEFAULT_WIND)), // 👈 fallback
+        };
 
-        let target_dt = Utc.timestamp_millis_opt(timestamp_millis)
-            .single()
-            .expect("Invalid timestamp");
+        let response = match response.error_for_status() {
+            Ok(r) => r,
+            Err(_) => return Ok(Some(DEFAULT_WIND)),
+        };
+
+        let response: OpenMeteoResponse = match response.json().await {
+            Ok(j) => j,
+            Err(_) => return Ok(Some(DEFAULT_WIND)),
+        };
+
+        let target_dt = match Utc.timestamp_millis_opt(timestamp_millis).single() {
+            Some(target_dt) => target_dt,
+            None => return Ok(Some(DEFAULT_WIND)),
+        };
+
         let target_hour = target_dt.hour();
-        
+
         for (i, time_str) in response.hourly.time.iter().enumerate() {
             if let Ok(hour_dt) = NaiveDateTime::parse_from_str(time_str, "%Y-%m-%dT%H:%M") {
                 if hour_dt.hour() == target_hour && hour_dt.date() == target_dt.date_naive() {
@@ -93,12 +112,14 @@ impl WindService {
                         speed_ms: response.hourly.wind_speed_10m[i] / 3.6,
                         direction_deg: response.hourly.wind_direction_10m[i],
                     };
+
                     WIND_CACHE.lock().unwrap().put(cache_key, sample);
                     return Ok(Some(sample));
                 }
             }
         }
-        Ok(None)
+
+        Ok(Some(DEFAULT_WIND))
     }
 
     pub async fn get_wind_interpolated(
